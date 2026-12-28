@@ -1,0 +1,1162 @@
+import sys
+import cv2
+import numpy as np
+from pathlib import Path
+import json
+import pandas as pd
+from datetime import datetime, timedelta
+import time
+import re
+import os
+import subprocess
+import multiprocessing as mp
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from ultralytics import YOLO
+from sklearn.cluster import KMeans
+
+from PyQt6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QPushButton, QLabel, QComboBox, QFileDialog, QDateEdit,
+    QSpinBox, QDoubleSpinBox, QProgressBar, QTextEdit, QListWidget,
+    QListWidgetItem, QScrollArea, QGridLayout, QGroupBox, QRadioButton,
+    QButtonGroup, QMessageBox, QLineEdit, QSlider, QColorDialog
+)
+from PyQt6.QtCore import Qt, QDate, QThread, pyqtSignal, QPoint
+from PyQt6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QIcon, QBrush
+
+# ====================== CONFIG ======================
+APP_VERSION = "1.0.0"
+DEFAULT_ROOT = Path("/mnt/cameras")
+ZONES_FILE = Path("motion_zones.json")
+OUTPUT_CSV = Path("detections.csv")
+PROCESS_EVERY_N_FRAMES = 15
+
+# Asset paths — search several locations so it works both when run
+# directly and when launched from the updater (script lives in app/).
+SCRIPT_DIR = Path(__file__).parent.resolve()
+_SEARCH_DIRS = [
+    SCRIPT_DIR,                  # next to the script
+    SCRIPT_DIR / "assets",
+    SCRIPT_DIR.parent,           # parent (launcher folder when script is in app/)
+    SCRIPT_DIR.parent / "assets",
+    SCRIPT_DIR.parent.parent / "assets",
+]
+
+def _find_asset(name: str) -> Path:
+    for d in _SEARCH_DIRS:
+        candidate = d / name
+        if candidate.exists():
+            return candidate
+    return SCRIPT_DIR / name  # fallback (won't exist, but keeps a Path)
+
+HEADER_LOGO = _find_asset("header_logo.png")
+APP_ICON = _find_asset("app_icon.png")
+# ====================================================
+
+STANDARD_COLORS = {
+    "Red": (0, 0, 255),
+    "Orange": (0, 128, 255),
+    "Yellow": (0, 255, 255),
+    "Green": (0, 255, 0),
+    "Teal": (255, 200, 80),
+    "Blue": (255, 0, 0),
+    "Purple": (128, 0, 128),
+    "Pink": (203, 192, 255),
+    "White": (255, 255, 255),
+    "Black": (0, 0, 0),
+}
+
+def resolve_root_path(raw: str, log_fn=None) -> Path:
+    r"""
+    Normalize a root path. Supports:
+      - normal local paths
+      - Windows UNC (\\server\\share or //server/share)
+      - smb://server/share  (tries gio mount on Linux)
+    Returns a Path that can be used with rglob / OpenCV.
+    """
+    raw = raw.strip()
+    if not raw:
+        return Path.cwd()
+
+    p = Path(raw)
+    if p.exists():
+        return p
+
+    smb_url = None
+    if raw.lower().startswith("smb://"):
+        smb_url = raw
+    elif raw.startswith("//") or raw.startswith("\\\\"):
+        cleaned = raw.replace("\\", "/").lstrip("/")
+        smb_url = f"smb://{cleaned}"
+
+    if smb_url and sys.platform != "win32":
+        try:
+            if log_fn:
+                log_fn(f"Attempting to mount {smb_url} via gio...")
+            subprocess.run(["gio", "mount", smb_url], check=False, capture_output=True, timeout=30)
+            uid = os.getuid()
+            gvfs_base = Path(f"/run/user/{uid}/gvfs")
+            if gvfs_base.exists():
+                for entry in gvfs_base.iterdir():
+                    if entry.is_dir() and "smb-share" in entry.name:
+                        if log_fn:
+                            log_fn(f"Using GVFS mount: {entry}")
+                        return entry
+            if log_fn:
+                log_fn("gio mount succeeded but could not locate the gvfs folder. Falling back to original path.")
+        except Exception as e:
+            if log_fn:
+                log_fn(f"gio mount failed: {e}")
+
+    if raw.startswith("//") or raw.startswith("\\\\"):
+        return Path(raw)
+    return Path(raw)
+
+def parse_date_from_string(text: str):
+    """Try to extract a datetime from common camera date patterns."""
+    patterns = [
+        r"(20\d{2})[-/](\d{1,2})[-/](\d{1,2})",
+        r"(\d{1,2})[-/](\d{1,2})[-/](20\d{2})",
+    ]
+    for pat in patterns:
+        m = re.search(pat, text)
+        if m:
+            try:
+                if len(m.group(1)) == 4:
+                    return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+                else:
+                    return datetime(int(m.group(3)), int(m.group(1)), int(m.group(2)))
+            except ValueError:
+                continue
+    return None
+
+class ZoneCanvas(QLabel):
+    zone_updated = pyqtSignal(list)
+    color_picked = pyqtSignal(tuple)
+
+    def __init__(self):
+        super().__init__()
+        self.setMinimumSize(960, 540)
+        self.setStyleSheet("background: #222; border: 1px solid #555;")
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.image = None
+        self.original_frame = None
+        self.inclusion_zones = []
+        self.exclusion_zones = []
+        self.drawing = False
+        self.start_point = None
+        self.current_rect = None
+        self.current_mode = None
+        self.eyedropper_mode = False
+        self.scale_x = 1.0
+        self.scale_y = 1.0
+        self.offset_x = 0
+        self.offset_y = 0
+
+    def set_frame(self, frame: np.ndarray):
+        if frame is None:
+            return
+        self.original_frame = frame.copy()
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        h, w, ch = rgb.shape
+        qimg = QImage(rgb.data, w, h, ch * w, QImage.Format.Format_RGB888)
+        self.image = QPixmap.fromImage(qimg)
+        self._update_pixmap_and_scales()
+
+    def _update_pixmap_and_scales(self):
+        if self.image is None:
+            return
+        scaled = self.image.scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        self.setPixmap(scaled)
+        if scaled.width() > 0 and scaled.height() > 0 and self.original_frame is not None:
+            self.scale_x = self.original_frame.shape[1] / scaled.width()
+            self.scale_y = self.original_frame.shape[0] / scaled.height()
+            self.offset_x = max(0, (self.width() - scaled.width()) // 2)
+            self.offset_y = max(0, (self.height() - scaled.height()) // 2)
+        self.update()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_pixmap_and_scales()
+
+    def widget_to_normalized(self, x, y):
+        if self.original_frame is None:
+            return None, None
+        px = x - self.offset_x
+        py = y - self.offset_y
+        pix = self.pixmap()
+        if pix is None or pix.width() == 0 or pix.height() == 0:
+            return None, None
+        if px < 0 or py < 0 or px >= pix.width() or py >= pix.height():
+            return None, None
+        nx = px / pix.width()
+        ny = py / pix.height()
+        return max(0.0, min(1.0, nx)), max(0.0, min(1.0, ny))
+
+    def mousePressEvent(self, event):
+        if self.eyedropper_mode and self.original_frame is not None:
+            self._pick_color(event.pos())
+            return
+        if self.image is None:
+            return
+
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.current_mode = "include"
+        elif event.button() == Qt.MouseButton.RightButton:
+            self.current_mode = "exclude"
+        else:
+            return
+
+        self.drawing = True
+        self.start_point = event.pos()
+
+    def _pick_color(self, pos):
+        pixmap = self.pixmap()
+        if pixmap is None:
+            return
+        x = pos.x() - self.offset_x
+        y = pos.y() - self.offset_y
+        if x < 0 or y < 0 or x >= pixmap.width() or y >= pixmap.height():
+            return
+        ix = int(x * self.scale_x)
+        iy = int(y * self.scale_y)
+        ix = max(0, min(ix, self.original_frame.shape[1] - 1))
+        iy = max(0, min(iy, self.original_frame.shape[0] - 1))
+        bgr = self.original_frame[iy, ix]
+        self.color_picked.emit((int(bgr[0]), int(bgr[1]), int(bgr[2])))
+        self.eyedropper_mode = False
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+
+    def mouseMoveEvent(self, event):
+        if self.drawing and self.start_point:
+            self.current_rect = (self.start_point, event.pos())
+            self.update()
+
+    def mouseReleaseEvent(self, event):
+        if not self.drawing or not self.start_point or self.current_mode is None:
+            return
+
+        end = event.pos()
+        nx1, ny1 = self.widget_to_normalized(self.start_point.x(), self.start_point.y())
+        nx2, ny2 = self.widget_to_normalized(end.x(), end.y())
+        if nx1 is not None and nx2 is not None:
+            zone = {
+                "x1": min(nx1, nx2),
+                "y1": min(ny1, ny2),
+                "x2": max(nx1, nx2),
+                "y2": max(ny1, ny2),
+            }
+            if self.current_mode == "include":
+                self.inclusion_zones.append(zone)
+            else:
+                self.exclusion_zones.append(zone)
+            self.zone_updated.emit(self.inclusion_zones + self.exclusion_zones)
+
+        self.drawing = False
+        self.current_rect = None
+        self.current_mode = None
+        self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.image is None:
+            return
+        painter = QPainter(self)
+        pix = self.pixmap()
+        if pix is None:
+            return
+
+        def draw_zones(zones, pen_color, fill_color):
+            pen = QPen(pen_color, 2)
+            painter.setPen(pen)
+            brush = QBrush(fill_color)
+            painter.setBrush(brush)
+            for z in zones:
+                wx1 = int(z["x1"] * pix.width()) + self.offset_x
+                wy1 = int(z["y1"] * pix.height()) + self.offset_y
+                wx2 = int(z["x2"] * pix.width()) + self.offset_x
+                wy2 = int(z["y2"] * pix.height()) + self.offset_y
+                painter.drawRect(min(wx1, wx2), min(wy1, wy2), abs(wx2 - wx1), abs(wy2 - wy1))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+
+        green_fill = QColor(0, 255, 0, 64)
+        draw_zones(self.inclusion_zones, QColor(0, 255, 0), green_fill)
+
+        red_fill = QColor(255, 0, 0, 64)
+        draw_zones(self.exclusion_zones, QColor(255, 0, 0), red_fill)
+
+        if self.current_rect and self.current_mode:
+            p1, p2 = self.current_rect
+            color = QColor(0, 255, 0) if self.current_mode == "include" else QColor(255, 0, 0)
+            fill = QColor(0, 255, 0, 64) if self.current_mode == "include" else QColor(255, 0, 0, 64)
+            painter.setPen(QPen(color, 2))
+            painter.setBrush(QBrush(fill))
+            painter.drawRect(min(p1.x(), p2.x()), min(p1.y(), p2.y()),
+                             abs(p2.x() - p1.x()), abs(p2.y() - p1.y()))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+
+    def clear_zones(self):
+        self.inclusion_zones = []
+        self.exclusion_zones = []
+        self.zone_updated.emit([])
+        self.update()
+
+    def get_all_zones(self):
+        return {
+            "inclusion": self.inclusion_zones[:],
+            "exclusion": self.exclusion_zones[:],
+        }
+
+class CameraScanWorker(QThread):
+    finished = pyqtSignal(list)
+    log = pyqtSignal(str)
+    progress = pyqtSignal(int)
+
+    def __init__(self, root, start_dt, end_dt):
+        super().__init__()
+        self.root = root
+        self.start_dt = start_dt
+        self.end_dt = end_dt
+        self._running = True
+
+    def stop(self):
+        self._running = False
+
+    def _should_enter_dir(self, path: Path) -> bool:
+        date = parse_date_from_string(path.name)
+        if date is None:
+            return True
+        return self.start_dt <= date <= self.end_dt
+
+    def _walk(self, current: Path, cameras: set, checked: list):
+        try:
+            for entry in current.iterdir():
+                if not self._running:
+                    return
+                checked[0] += 1
+                if checked[0] % 50 == 0:
+                    self.progress.emit(checked[0])
+
+                if entry.is_dir():
+                    if self._should_enter_dir(entry):
+                        self._walk(entry, cameras, checked)
+                    continue
+
+                if entry.suffix.lower() not in {".mp4", ".mkv", ".avi", ".mov", ".ts", ".m4v", ".wmv"}:
+                    continue
+
+                date = parse_date_from_string(str(entry))
+                if date is None or not (self.start_dt <= date <= self.end_dt):
+                    continue
+
+                filename = entry.stem
+                date_in_name = re.search(r"\d{1,2}[-/]\d{1,2}[-/]20\d{2}|20\d{2}[-/]\d{1,2}[-/]\d{1,2}", filename)
+                if date_in_name:
+                    cam = filename[:date_in_name.start()].strip(" -_")
+                else:
+                    cam = re.split(r"\s+\d", filename, maxsplit=1)[0].strip()
+                if cam and len(cam) > 2 and not cam.isdigit():
+                    cameras.add(cam)
+        except Exception as e:
+            self.log.emit(f"Scan error in {current}: {e}")
+
+    def run(self):
+        cameras = set()
+        checked = [0]
+        try:
+            self._walk(self.root, cameras, checked)
+        except Exception as e:
+            self.log.emit(f"Scan error: {e}")
+        self.progress.emit(checked[0])
+        self.finished.emit(sorted(cameras))
+
+class AnalysisWorker(QThread):
+    progress = pyqtSignal(int, int)
+    log = pyqtSignal(str)
+    finished = pyqtSignal()
+    result_written = pyqtSignal(str)
+
+    def __init__(self, videos, mode, zones, color, variance, output_csv):
+        super().__init__()
+        self.videos = videos
+        self.mode = mode
+        self.inclusion_zones = zones.get("inclusion", []) if isinstance(zones, dict) else []
+        self.exclusion_zones = zones.get("exclusion", []) if isinstance(zones, dict) else []
+        self.color = color
+        self.variance = variance
+        self.output_csv = output_csv
+        self._running = True
+
+    def stop(self):
+        self._running = False
+
+    def run(self):
+        total = len(self.videos)
+        results = []
+        model = None
+        if self.mode in (2, 3):
+            model = YOLO("yolov8n.pt")
+
+        for i, video_path in enumerate(self.videos):
+            if not self._running:
+                break
+            self.progress.emit(i + 1, total)
+            hit = self.analyze_video(video_path, model)
+            if hit:
+                results.append({"video": str(video_path), "hit": True, "mode": self.mode})
+                self.result_written.emit(str(video_path))
+                df = pd.DataFrame(results)
+                df.to_csv(self.output_csv, index=False)
+
+        self.finished.emit()
+
+    def _build_roi_mask(self, frame_w, frame_h):
+        mask = np.zeros((frame_h, frame_w), dtype=np.uint8)
+
+        if not self.inclusion_zones:
+            mask[:] = 255
+        else:
+            for z in self.inclusion_zones:
+                x1 = max(0, int(z["x1"] * frame_w))
+                y1 = max(0, int(z["y1"] * frame_h))
+                x2 = min(frame_w, int(z["x2"] * frame_w))
+                y2 = min(frame_h, int(z["y2"] * frame_h))
+                if x2 > x1 and y2 > y1:
+                    mask[y1:y2, x1:x2] = 255
+
+        for z in self.exclusion_zones:
+            x1 = max(0, int(z["x1"] * frame_w))
+            y1 = max(0, int(z["y1"] * frame_h))
+            x2 = min(frame_w, int(z["x2"] * frame_w))
+            y2 = min(frame_h, int(z["y2"] * frame_h))
+            if x2 > x1 and y2 > y1:
+                mask[y1:y2, x1:x2] = 0
+
+        return mask
+
+    def analyze_video(self, path, model):
+        cap = cv2.VideoCapture(str(path))
+        if not cap.isOpened():
+            return False
+        frame_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        frame_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        frame_count = 0
+        prev_gray = None
+        hit = False
+
+        roi_mask = self._build_roi_mask(frame_w, frame_h)
+        has_any_search_area = np.count_nonzero(roi_mask) > 0
+
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
+            frame_count += 1
+            if frame_count % PROCESS_EVERY_N_FRAMES != 0:
+                continue
+
+            if not has_any_search_area:
+                continue
+
+            masked = cv2.bitwise_and(frame, frame, mask=roi_mask)
+
+            if self.mode == 0:
+                if self.color is not None:
+                    lower = np.array([max(0, c - self.variance) for c in self.color])
+                    upper = np.array([min(255, c + self.variance) for c in self.color])
+                    color_mask = cv2.inRange(masked, lower, upper)
+                    if np.count_nonzero(color_mask) > 500:
+                        hit = True
+                        break
+
+            elif self.mode == 1:
+                gray = cv2.cvtColor(masked, cv2.COLOR_BGR2GRAY)
+                gray = cv2.GaussianBlur(gray, (21, 21), 0)
+                if prev_gray is not None and prev_gray.shape == gray.shape:
+                    diff = cv2.absdiff(prev_gray, gray)
+                    _, thresh = cv2.threshold(diff, 25, 255, cv2.THRESH_BINARY)
+                    thresh = cv2.bitwise_and(thresh, thresh, mask=roi_mask)
+                    if np.count_nonzero(thresh) > 1000:
+                        hit = True
+                        break
+                prev_gray = gray
+
+            elif self.mode in (2, 3):
+                results = model(frame, classes=[0, 2], conf=0.4, verbose=False)
+                if results and len(results[0].boxes) > 0:
+                    for box in results[0].boxes.xyxy.cpu().numpy():
+                        bx1, by1, bx2, by2 = map(int, box)
+                        cx = (bx1 + bx2) // 2
+                        cy = (by1 + by2) // 2
+                        if 0 <= cx < frame_w and 0 <= cy < frame_h and roi_mask[cy, cx] > 0:
+                            if self.mode == 2:
+                                hit = True
+                                break
+                            else:
+                                crop = frame[by1:by2, bx1:bx2]
+                                if crop.size == 0 or self.color is None:
+                                    continue
+                                lower = np.array([max(0, c - self.variance) for c in self.color])
+                                upper = np.array([min(255, c + self.variance) for c in self.color])
+                                color_mask = cv2.inRange(crop, lower, upper)
+                                if np.count_nonzero(color_mask) > 200:
+                                    hit = True
+                                    break
+                    if hit:
+                        break
+
+        cap.release()
+        return hit
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("ArcLens")
+        self.resize(1280, 800)
+        if APP_ICON.exists():
+            self.setWindowIcon(QIcon(str(APP_ICON)))
+
+        self.zones = {"inclusion": [], "exclusion": []}
+        self.selected_faces = []
+        self.selected_cars = []
+        self.discovered_cameras = []
+        self.selected_color = None
+        self.color_variance = 30
+        self.sampled_color_buttons = []
+        self.worker = None
+        self.scan_worker = None
+
+        central = QWidget()
+        self.setCentralWidget(central)
+        layout = QVBoxLayout(central)
+
+        # Header with logo and About button
+        header = QHBoxLayout()
+        self.logo_label = QLabel()
+        self.logo_label.setMinimumHeight(80)
+        if HEADER_LOGO.exists():
+            pix = QPixmap(str(HEADER_LOGO))
+            # Crop excess dark background
+            img = pix.toImage()
+            w, h = img.width(), img.height()
+            min_x, min_y, max_x, max_y = w, h, 0, 0
+            for y in range(0, h, 3):
+                for x in range(0, w, 3):
+                    c = img.pixelColor(x, y)
+                    if c.lightness() > 20:
+                        min_x = min(min_x, x)
+                        min_y = min(min_y, y)
+                        max_x = max(max_x, x)
+                        max_y = max(max_y, y)
+            if max_x > min_x and max_y > min_y:
+                pad = 8
+                cropped = pix.copy(
+                    max(0, min_x - pad),
+                    max(0, min_y - pad),
+                    min(w - max(0, min_x - pad), max_x - min_x + pad * 2),
+                    min(h - max(0, min_y - pad), max_y - min_y + pad * 2),
+                )
+            else:
+                cropped = pix
+            # Force a wide header size (twice as wide as before)
+            scaled = cropped.scaled(1040, 160, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            self.logo_label.setPixmap(scaled)
+            self.logo_label.setMinimumWidth(scaled.width())
+            self.logo_label.setMaximumHeight(160)
+            self.logo_label.setMinimumHeight(120)
+        else:
+            self.logo_label.setText("ArcLens")
+            self.logo_label.setStyleSheet("font-size: 24px; font-weight: bold; color: #50C8C7;")
+            self.logo_label.setMinimumWidth(480)
+        # Logo in its own centered header section
+        header.addStretch()
+        header.addWidget(self.logo_label)
+        header.addStretch()
+        layout.addLayout(header)
+
+        # About button on its own row, right-aligned
+        about_row = QHBoxLayout()
+        about_row.addStretch()
+        self.about_btn = QPushButton("About")
+        self.about_btn.clicked.connect(self.show_about)
+        about_row.addWidget(self.about_btn)
+        layout.addLayout(about_row)
+
+        # Two-column controls: left = setup (above red line), right = scan/actions (below red line)
+        controls_row = QHBoxLayout()
+
+        # LEFT COLUMN — Detection Mode (vertical) on left, Root Path + Dates on right
+        left_col = QHBoxLayout()
+
+        # Red area: Detection Mode stacked vertically
+        mode_group = QGroupBox("Detection Mode")
+        mode_layout = QVBoxLayout()
+        self.mode_group = QButtonGroup()
+        modes = ["Color", "Motion in Zone", "Person/Car in Zone", "Person/Car + Color"]
+        for i, m in enumerate(modes):
+            rb = QRadioButton(m)
+            if i == 2:
+                rb.setChecked(True)
+            self.mode_group.addButton(rb, i)
+            mode_layout.addWidget(rb)
+        mode_group.setLayout(mode_layout)
+        left_col.addWidget(mode_group)
+
+        # Right side of left column: Root Path (top) + Dates (bottom)
+        right_of_left = QVBoxLayout()
+
+        # Blue area: Root Path
+        root_layout = QHBoxLayout()
+        root_layout.addWidget(QLabel("Root Path:"))
+        self.root_input = QLineEdit(str(DEFAULT_ROOT))
+        self.root_input.setPlaceholderText("/mnt/cameras  or  smb://server/share  or  //server/share")
+        root_layout.addWidget(self.root_input)
+        self.root_btn = QPushButton("Browse...")
+        self.root_btn.clicked.connect(self.select_root)
+        root_layout.addWidget(self.root_btn)
+        right_of_left.addLayout(root_layout)
+
+        # Green area: Dates stacked vertically
+        today = QDate.currentDate()
+        date_layout = QVBoxLayout()
+
+        start_row = QHBoxLayout()
+        start_row.addWidget(QLabel("Start:"))
+        self.start_date = QDateEdit(today.addDays(-7))
+        self.start_date.setCalendarPopup(True)
+        self.start_date.setDisplayFormat("yyyy-MM-dd (ddd)")
+        start_row.addWidget(self.start_date)
+        date_layout.addLayout(start_row)
+
+        end_row = QHBoxLayout()
+        end_row.addWidget(QLabel("End:"))
+        self.end_date = QDateEdit(today)
+        self.end_date.setCalendarPopup(True)
+        self.end_date.setDisplayFormat("yyyy-MM-dd (ddd)")
+        end_row.addWidget(self.end_date)
+        date_layout.addLayout(end_row)
+
+        right_of_left.addLayout(date_layout)
+
+        self.start_date.dateChanged.connect(self.on_start_date_changed)
+        self.end_date.dateChanged.connect(self.on_end_date_changed)
+        self.on_start_date_changed(self.start_date.date())
+
+        right_of_left.addStretch()
+        left_col.addLayout(right_of_left, stretch=1)
+
+        controls_row.addLayout(left_col, stretch=1)
+
+        # RIGHT COLUMN
+        right_col = QVBoxLayout()
+
+        scan_row = QHBoxLayout()
+        self.scan_btn = QPushButton("Scan for Cameras")
+        self.scan_btn.clicked.connect(self.on_scan_cameras)
+        scan_row.addWidget(self.scan_btn)
+        self.cancel_scan_btn = QPushButton("Cancel Scan")
+        self.cancel_scan_btn.setEnabled(False)
+        self.cancel_scan_btn.clicked.connect(self.cancel_scan)
+        scan_row.addWidget(self.cancel_scan_btn)
+        right_col.addLayout(scan_row)
+
+        self.camera_list = QListWidget()
+        self.camera_list.setMaximumHeight(120)
+        self.camera_list.itemChanged.connect(self.update_run_button_state)
+        right_col.addWidget(self.camera_list)
+
+        right_col.addStretch()
+        controls_row.addLayout(right_col, stretch=1)
+
+        layout.addLayout(controls_row)
+
+        self.color_group = QGroupBox("Color Selection")
+        color_layout = QVBoxLayout()
+        color_btn_layout = QHBoxLayout()
+        for name, bgr in STANDARD_COLORS.items():
+            btn = QPushButton(name)
+            btn.setStyleSheet(f"background-color: rgb({bgr[2]},{bgr[1]},{bgr[0]}); color: {'black' if name in ('Yellow','White','Teal') else 'white'};")
+            btn.clicked.connect(lambda checked, n=name, c=bgr: self.select_color(n, c))
+            color_btn_layout.addWidget(btn)
+        color_layout.addLayout(color_btn_layout)
+
+        tools_layout = QHBoxLayout()
+        self.dropper_btn = QPushButton("Eyedropper")
+        self.dropper_btn.setEnabled(False)
+        self.dropper_btn.clicked.connect(self.start_eyedropper)
+        tools_layout.addWidget(self.dropper_btn)
+        self.wheel_btn = QPushButton("Color Wheel")
+        self.wheel_btn.clicked.connect(self.open_color_wheel)
+        tools_layout.addWidget(self.wheel_btn)
+        self.sample_btn = QPushButton("Sample from Video")
+        self.sample_btn.setEnabled(False)
+        self.sample_btn.clicked.connect(self.sample_colors_from_video)
+        tools_layout.addWidget(self.sample_btn)
+        color_layout.addLayout(tools_layout)
+
+        self.sampled_layout = QHBoxLayout()
+        color_layout.addLayout(self.sampled_layout)
+
+        var_layout = QHBoxLayout()
+        var_layout.addWidget(QLabel("Variance:"))
+        self.variance_slider = QSlider(Qt.Orientation.Horizontal)
+        self.variance_slider.setRange(0, 100)
+        self.variance_slider.setValue(30)
+        self.variance_slider.valueChanged.connect(self.on_variance_changed)
+        var_layout.addWidget(self.variance_slider)
+        self.variance_label = QLabel("30")
+        var_layout.addWidget(self.variance_label)
+        color_layout.addLayout(var_layout)
+        self.color_group.setLayout(color_layout)
+        layout.addWidget(self.color_group)
+
+        self.canvas = ZoneCanvas()
+        self.canvas.zone_updated.connect(self.on_zones_updated)
+        self.canvas.color_picked.connect(self.on_color_picked)
+        layout.addWidget(self.canvas)
+
+        # Zone controls below the canvas
+        ref_layout = QHBoxLayout()
+        self.ref_btn = QPushButton("Select Reference Video")
+        self.ref_btn.clicked.connect(self.select_reference)
+        ref_layout.addWidget(self.ref_btn)
+        self.clear_zones_btn = QPushButton("Clear Zones")
+        self.clear_zones_btn.clicked.connect(lambda: self.canvas.clear_zones())
+        ref_layout.addWidget(self.clear_zones_btn)
+        self.accept_zones_btn = QPushButton("Accept Zones")
+        self.accept_zones_btn.clicked.connect(self.accept_zones)
+        ref_layout.addWidget(self.accept_zones_btn)
+        layout.addLayout(ref_layout)
+
+        zone_help = QLabel("Left-click/drag = green inclusion zone   |   Right-click/drag = red exclusion zone")
+        zone_help.setStyleSheet("color: #aaa; font-size: 11px;")
+        layout.addWidget(zone_help)
+
+        gallery_group = QGroupBox("Extracted Faces / Cars (select to search for)")
+        gallery_layout = QVBoxLayout()
+        self.gallery = QListWidget()
+        self.gallery.setViewMode(QListWidget.ViewMode.IconMode)
+        self.gallery.setIconSize(self.gallery.sizeHint())
+        self.gallery.setSelectionMode(QListWidget.SelectionMode.MultiSelection)
+        gallery_layout.addWidget(self.gallery)
+        self.extract_btn = QPushButton("Extract from Reference")
+        self.extract_btn.clicked.connect(self.extract_references)
+        gallery_layout.addWidget(self.extract_btn)
+        gallery_group.setLayout(gallery_layout)
+        layout.addWidget(gallery_group)
+        self.gallery_group = gallery_group
+
+        run_layout = QHBoxLayout()
+        self.run_btn = QPushButton("Start Analysis")
+        self.run_btn.clicked.connect(self.start_analysis)
+        self.run_btn.setEnabled(False)
+        run_layout.addWidget(self.run_btn)
+        self.progress = QProgressBar()
+        run_layout.addWidget(self.progress)
+        self.status = QLabel("Ready")
+        run_layout.addWidget(self.status)
+        layout.addLayout(run_layout)
+
+        self.log = QTextEdit()
+        self.log.setReadOnly(True)
+        layout.addWidget(self.log)
+
+        self.current_frame = None
+        self.reference_path = None
+
+        self.mode_group.idClicked.connect(self.update_mode_visibility)
+        self.update_mode_visibility()
+
+    def closest_color_name(self, bgr):
+        b, g, r = [int(c) for c in bgr]
+        hsv = cv2.cvtColor(np.uint8([[[b, g, r]]]), cv2.COLOR_BGR2HSV)[0][0]
+        h, s, v = int(hsv[0]), int(hsv[1]), int(hsv[2])
+        if s < 30 or v < 40:
+            if v > 200: return "White"
+            if v < 50: return "Black"
+            return "Gray"
+        if h <= 8 or h >= 170: return "Red"
+        if 9 <= h <= 22: return "Orange"
+        if 23 <= h <= 35: return "Yellow"
+        if 36 <= h <= 75: return "Green"
+        if 76 <= h <= 95: return "Teal"
+        if 96 <= h <= 130: return "Blue"
+        if 131 <= h <= 155: return "Purple"
+        if 156 <= h <= 169: return "Pink"
+        min_dist = float("inf")
+        closest = "Unknown"
+        bgr_arr = np.array(bgr)
+        for name, std in STANDARD_COLORS.items():
+            dist = np.linalg.norm(bgr_arr - np.array(std))
+            if dist < min_dist:
+                min_dist = dist
+                closest = name
+        return closest
+
+    def show_about(self):
+        about = QMessageBox(self)
+        about.setWindowTitle("About ArcLens")
+        about.setIcon(QMessageBox.Icon.Information)
+        if APP_ICON.exists():
+            about.setIconPixmap(QPixmap(str(APP_ICON)).scaled(64, 64, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+
+        text = f"""<h2>ArcLens</h2>
+<p><b>Version:</b> {APP_VERSION}</p>
+<p>A desktop tool for analyzing archived security camera footage.</p>
+<p><b>Legal Note:</b> ArcLens is an independent tool and is not affiliated with, endorsed by, or sponsored by any camera system manufacturer. This software is designed to help analyze footage that has been archived from security camera systems.</p>
+<hr>
+<p><b>License:</b> MIT License</p>
+<p>Copyright (c) 2026 pyromra</p>
+<p>Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:</p>
+<p>The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.</p>
+<p>THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.</p>
+<hr>
+<p><b>AI Disclosure:</b> This application was created with the assistance of AI (Grok by xAI). 
+The design, code structure, and implementation were guided by AI tools while being 
+reviewed and directed by the author. This is disclosed in the interest of transparency.</p>
+<p>Source: <a href="https://github.com/pyromra/ArcLens">github.com/pyromra/ArcLens</a></p>
+"""
+        about.setText(text)
+        about.setTextFormat(Qt.TextFormat.RichText)
+        about.exec()
+
+    def on_start_date_changed(self, date):
+        self.end_date.setMinimumDate(date)
+
+    def on_end_date_changed(self, date):
+        if date < self.start_date.date():
+            self.start_date.setDate(date)
+
+    def select_color(self, name, bgr):
+        self.selected_color = bgr
+        hex_code = f"#{bgr[2]:02x}{bgr[1]:02x}{bgr[0]:02x}".upper()
+        self.log.append(f"Selected color: {name} ({hex_code})")
+
+    def on_variance_changed(self, value):
+        self.color_variance = value
+        self.variance_label.setText(str(value))
+
+    def start_eyedropper(self):
+        self.canvas.eyedropper_mode = True
+        self.canvas.setCursor(Qt.CursorShape.CrossCursor)
+        self.log.append("Eyedropper active — click on the video to pick a color")
+
+    def on_color_picked(self, bgr):
+        hex_code = f"#{bgr[2]:02x}{bgr[1]:02x}{bgr[0]:02x}".upper()
+        name = self.closest_color_name(bgr)
+        self.selected_color = bgr
+        self.log.append(f"Color chosen: {name} ({hex_code})")
+
+    def open_color_wheel(self):
+        color = QColorDialog.getColor()
+        if color.isValid():
+            bgr = (color.blue(), color.green(), color.red())
+            self.select_color("Custom", bgr)
+
+    def sample_colors_from_video(self):
+        if self.current_frame is None or self.reference_path is None:
+            return
+        for btn in self.sampled_color_buttons:
+            btn.deleteLater()
+        self.sampled_color_buttons.clear()
+        cap = cv2.VideoCapture(str(self.reference_path))
+        frames = []
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        step = max(1, total // 12)
+        for i in range(0, min(total, 400), step):
+            cap.set(cv2.CAP_PROP_POS_FRAMES, i)
+            ret, frame = cap.read()
+            if ret:
+                small = cv2.resize(frame, (160, 90))
+                frames.append(small.reshape(-1, 3))
+        cap.release()
+        if not frames:
+            return
+        data = np.vstack(frames).astype(np.float32)
+        kmeans = KMeans(n_clusters=12, random_state=0, n_init=5).fit(data)
+        centers = kmeans.cluster_centers_.astype(int)
+        labels = kmeans.labels_
+        unique, counts = np.unique(labels, return_counts=True)
+        sorted_idx = np.argsort(-counts)
+        centers = centers[sorted_idx]
+        selected = []
+        for c in centers:
+            if all(np.linalg.norm(c - s) > 45 for s in selected):
+                selected.append(c)
+            if len(selected) >= 8:
+                break
+        for i, bgr in enumerate(selected):
+            bgr = tuple(int(x) for x in bgr)
+            btn = QPushButton(f"Sample {i+1}")
+            btn.setStyleSheet(f"background-color: rgb({bgr[2]},{bgr[1]},{bgr[0]}); min-width: 60px;")
+            btn.clicked.connect(lambda checked, c=bgr: self.select_color("Sample", c))
+            self.sampled_layout.addWidget(btn)
+            self.sampled_color_buttons.append(btn)
+        self.log.append(f"Added {len(selected)} distinct sampled colors from video")
+
+    def update_mode_visibility(self):
+        mode = self.mode_group.checkedId()
+        self.color_group.setVisible(mode in (0, 3))
+        self.gallery_group.setVisible(mode in (2, 3))
+
+    def select_root(self):
+        path = QFileDialog.getExistingDirectory(self, "Select Root Folder", self.root_input.text())
+        if path:
+            self.root_input.setText(path)
+
+    def select_reference(self):
+        raw = self.root_input.text().strip()
+        resolved = resolve_root_path(raw, self.log.append)
+        start_dir = str(resolved) if resolved.exists() else str(Path.home())
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select Reference Video", start_dir,
+            "Video Files (*.mp4 *.mkv *.avi *.mov *.ts *.m4v)"
+        )
+        if path:
+            self.reference_path = Path(path)
+            cap = cv2.VideoCapture(str(path))
+            ret, frame = cap.read()
+            cap.release()
+            if ret:
+                self.current_frame = frame
+                self.canvas.set_frame(frame)
+                self.canvas.clear_zones()
+                self.zones = {"inclusion": [], "exclusion": []}
+                self.dropper_btn.setEnabled(True)
+                self.sample_btn.setEnabled(True)
+                self.log.append(f"Loaded reference: {path}")
+            else:
+                self.log.append(f"Could not read frame from: {path}")
+
+    def get_selected_cameras(self):
+        selected = []
+        for i in range(self.camera_list.count()):
+            item = self.camera_list.item(i)
+            if item.checkState() == Qt.CheckState.Checked:
+                selected.append(item.text())
+        return selected
+
+    def update_run_button_state(self):
+        selected = self.get_selected_cameras()
+        self.run_btn.setEnabled(len(selected) > 0)
+
+    def on_scan_progress(self, count):
+        self.status.setText(f"Scanning… {count:,} files checked")
+        if count % 200 == 0:
+            self.log.append(f"Scan progress: {count:,} files checked")
+
+    def set_controls_enabled(self, enabled: bool):
+        """Enable/disable everything except the cancel button."""
+        widgets = [
+            self.scan_btn, self.root_btn, self.ref_btn,
+            self.clear_zones_btn, self.accept_zones_btn,
+            self.run_btn, self.dropper_btn, self.wheel_btn,
+            self.sample_btn, self.start_date, self.end_date,
+            self.root_input, self.camera_list, self.canvas,
+        ]
+        for w in widgets:
+            if w is not None:
+                w.setEnabled(enabled)
+        # Color buttons
+        for i in range(self.color_group.layout().count()):
+            item = self.color_group.layout().itemAt(i)
+            if item and item.layout():
+                for j in range(item.layout().count()):
+                    child = item.layout().itemAt(j)
+                    if child and child.widget():
+                        child.widget().setEnabled(enabled)
+        self.cancel_scan_btn.setEnabled(not enabled)
+
+    def cancel_scan(self):
+        if self.scan_worker and self.scan_worker.isRunning():
+            self.scan_worker.stop()
+            self.log.append("Scan cancelled by user.")
+            self.status.setText("Scan cancelled")
+            self.set_controls_enabled(True)
+            self.cancel_scan_btn.setEnabled(False)
+
+    def on_scan_cameras(self):
+        raw = self.root_input.text().strip()
+        root = resolve_root_path(raw, self.log.append)
+        if not root.exists():
+            self.log.append(f"Root path does not exist: {root}")
+            return
+
+        start = self.start_date.date().toPyDate()
+        end = self.end_date.date().toPyDate()
+        start_dt = datetime(start.year, start.month, start.day)
+        end_dt = datetime(end.year, end.month, end.day)
+
+        self.set_controls_enabled(False)
+        self.status.setText("Scanning for cameras...")
+        self.log.append("Scanning for cameras in background (date-aware)...")
+
+        self.scan_worker = CameraScanWorker(root, start_dt, end_dt)
+        self.scan_worker.finished.connect(self.on_scan_finished)
+        self.scan_worker.log.connect(self.log.append)
+        self.scan_worker.progress.connect(self.on_scan_progress)
+        self.scan_worker.start()
+
+    def on_scan_finished(self, cameras):
+        self.discovered_cameras = cameras
+        self.camera_list.clear()
+        for cam in cameras:
+            item = QListWidgetItem(cam)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked)
+            self.camera_list.addItem(item)
+        self.log.append(f"Discovered cameras: {cameras}")
+        self.set_controls_enabled(True)
+        self.cancel_scan_btn.setEnabled(False)
+        self.status.setText("Ready")
+        self.update_run_button_state()
+
+    def on_zones_updated(self, zones):
+        inc = len(self.canvas.inclusion_zones)
+        exc = len(self.canvas.exclusion_zones)
+        self.log.append(f"Zones updated: {inc} inclusion, {exc} exclusion")
+
+    def accept_zones(self):
+        all_z = self.canvas.get_all_zones()
+        if not all_z["inclusion"] and not all_z["exclusion"]:
+            self.log.append("No zones drawn yet.")
+            return
+        self.zones = all_z
+        self.log.append(f"Accepted zones — inclusion: {len(all_z['inclusion'])}, exclusion: {len(all_z['exclusion'])}")
+        for i, z in enumerate(all_z["inclusion"]):
+            self.log.append(f"  Inclusion {i+1}: {z}")
+        for i, z in enumerate(all_z["exclusion"]):
+            self.log.append(f"  Exclusion {i+1}: {z}")
+
+    def extract_references(self):
+        if self.mode_group.checkedId() not in (2, 3):
+            return
+        if self.reference_path is None or self.current_frame is None:
+            QMessageBox.warning(self, "No Reference", "Select a reference video first.")
+            return
+        self.gallery.clear()
+        model = YOLO("yolov8n.pt")
+        results = model(self.current_frame, classes=[0, 2], conf=0.4, verbose=False)
+        if results and len(results[0].boxes) > 0:
+            boxes = results[0].boxes.xyxy.cpu().numpy()
+            for i, box in enumerate(boxes):
+                x1, y1, x2, y2 = map(int, box)
+                crop = self.current_frame[y1:y2, x1:x2]
+                if crop.size == 0:
+                    continue
+                rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+                h, w, ch = rgb.shape
+                qimg = QImage(rgb.data, w, h, ch * w, QImage.Format.Format_RGB888)
+                pixmap = QPixmap.fromImage(qimg).scaled(120, 120, Qt.AspectRatioMode.KeepAspectRatio)
+                item = QListWidgetItem()
+                item.setIcon(QIcon(pixmap))
+                item.setText(f"Item {i}")
+                item.setData(Qt.ItemDataRole.UserRole, crop)
+                self.gallery.addItem(item)
+        self.log.append(f"Extracted {self.gallery.count()} items")
+
+    def start_analysis(self):
+        selected_cameras = self.get_selected_cameras()
+        if not selected_cameras:
+            self.log.append("No cameras selected.")
+            return
+
+        raw = self.root_input.text().strip()
+        root = resolve_root_path(raw, self.log.append)
+        if not root.exists():
+            self.log.append(f"Root path does not exist: {root}")
+            return
+
+        start = self.start_date.date().toPyDate()
+        end = self.end_date.date().toPyDate()
+        start_dt = datetime(start.year, start.month, start.day)
+        end_dt = datetime(end.year, end.month, end.day)
+
+        default_name = f"ArcLens_{start.strftime('%Y-%m-%d')}_to_{end.strftime('%Y-%m-%d')}.csv"
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Detection Results",
+            str(Path.cwd() / default_name),
+            "CSV Files (*.csv);;All Files (*)"
+        )
+        if not path:
+            self.log.append("Export cancelled.")
+            return
+        output_csv = Path(path)
+
+        video_exts = {".mp4", ".mkv", ".avi", ".mov", ".ts", ".m4v", ".wmv"}
+        videos = []
+        self.log.append(f"Scanning {root} for selected cameras...")
+        QApplication.processEvents()
+
+        def collect(current):
+            try:
+                for entry in current.iterdir():
+                    if entry.is_dir():
+                        d = parse_date_from_string(entry.name)
+                        if d is None or (start_dt <= d <= end_dt):
+                            collect(entry)
+                        continue
+                    if entry.suffix.lower() not in video_exts:
+                        continue
+                    date = parse_date_from_string(str(entry))
+                    if date is None or not (start_dt <= date <= end_dt):
+                        continue
+                    stem = entry.stem
+                    if any(stem.startswith(cam) for cam in selected_cameras):
+                        videos.append(entry)
+            except Exception as e:
+                self.log.append(f"Collect error: {e}")
+
+        collect(root)
+
+        self.log.append(f"Found {len(videos)} videos.")
+        if not videos:
+            return
+
+        already_done = set()
+        if output_csv.exists():
+            try:
+                existing = pd.read_csv(output_csv)
+                if "video" in existing.columns:
+                    already_done = set(existing["video"].astype(str))
+                self.log.append(f"Resuming: skipping {len(already_done)} already processed")
+            except Exception as e:
+                self.log.append(f"Could not read existing CSV: {e}")
+
+        videos = [v for v in videos if str(v) not in already_done]
+        self.log.append(f"{len(videos)} videos left to process.")
+        if not videos:
+            self.log.append("All videos already processed.")
+            return
+
+        mode = self.mode_group.checkedId()
+        zones = self.zones
+        self.progress.setMaximum(len(videos))
+        self.progress.setValue(0)
+        self.run_btn.setEnabled(False)
+        self.status.setText("Analyzing...")
+
+        self.worker = AnalysisWorker(videos, mode, zones, self.selected_color, self.color_variance, output_csv)
+        self.worker.progress.connect(lambda cur, tot: self.progress.setValue(cur))
+        self.worker.log.connect(self.log.append)
+        self.worker.result_written.connect(lambda v: self.log.append(f"Hit: {Path(v).name}"))
+        self.worker.finished.connect(self.on_analysis_finished)
+        self.worker.start()
+
+    def on_analysis_finished(self):
+        self.run_btn.setEnabled(True)
+        self.status.setText("Finished")
+        self.log.append("Analysis complete.")
+        self.progress.setValue(self.progress.maximum())
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    window = MainWindow()
+    window.show()
+    sys.exit(app.exec())
