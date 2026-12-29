@@ -512,6 +512,8 @@ class AnalysisWorker(QThread):
                     except Exception as e:
                         self.log.emit(f"Immich error: {e}")
 
+        hit_count = sum(1 for r in results if r.get("hit"))
+        self.hit_count.emit(hit_count)
         self.finished.emit()
 
     def _build_roi_mask(self, frame_w, frame_h):
@@ -1423,15 +1425,20 @@ class MainWindow(QMainWindow):
         self.worker.progress.connect(lambda cur, tot: self.progress.setValue(cur))
         self.worker.log.connect(self.log.append)
         self.worker.result_written.connect(lambda v: self.log.append(f"Hit: {Path(v).name}"))
+        self.worker.hit_count.connect(self.on_hit_count)
         self.worker.finished.connect(self.on_analysis_finished)
         self.worker.start()
+
+    def on_hit_count(self, count):
+        self._last_hit_count = count
 
     def on_analysis_finished(self):
         self.run_btn.setText("Start Analysis")
         self.run_btn.setEnabled(True)
         self._analyzing = False
         self.status.setText("Finished")
-        self.log.append("Analysis complete.")
+        count = getattr(self, "_last_hit_count", 0)
+        self.log.append(f"Analysis complete. {count} video(s) flagged.")
         self.progress.setValue(self.progress.maximum())
 
 if __name__ == "__main__":
