@@ -12,6 +12,9 @@ import subprocess
 import multiprocessing as mp
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from ultralytics import YOLO
+from urllib.request import urlopen, Request
+from urllib.error import URLError, HTTPError
+import ssl
 from sklearn.cluster import KMeans
 
 from PyQt6.QtWidgets import (
@@ -28,6 +31,7 @@ from PyQt6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QIcon, QBrush
 APP_VERSION = "1.0.0"
 DEFAULT_ROOT = Path("/mnt/cameras")
 ZONES_FILE = Path("motion_zones.json")
+SETTINGS_FILE = Path("arclens_settings.json")
 OUTPUT_CSV = Path("detections.csv")
 PROCESS_EVERY_N_FRAMES = 15
 
@@ -65,6 +69,82 @@ STANDARD_COLORS = {
     "White": (255, 255, 255),
     "Black": (0, 0, 0),
 }
+
+
+# ====================== IMMICH CLIENT ======================
+class ImmichClient:
+    def __init__(self, base_url: str, api_key: str):
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+        self.headers = {
+            "x-api-key": api_key,
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        }
+
+    def _request(self, method: str, path: str, data=None):
+        url = f"{self.base_url}/api{path}"
+        body = json.dumps(data).encode() if data is not None else None
+        req = Request(url, data=body, headers=self.headers, method=method)
+        ctx = ssl.create_default_context()
+        try:
+            with urlopen(req, context=ctx, timeout=30) as resp:
+                return json.loads(resp.read().decode())
+        except HTTPError as e:
+            raise RuntimeError(f"Immich API error {e.code}: {e.read().decode()[:200]}")
+        except URLError as e:
+            raise RuntimeError(f"Immich connection failed: {e.reason}")
+
+    def test_connection(self) -> bool:
+        try:
+            self._request("GET", "/server/ping")
+            return True
+        except Exception:
+            return False
+
+    def list_albums(self) -> list:
+        return self._request("GET", "/albums") or []
+
+    def create_album(self, name: str) -> dict:
+        return self._request("POST", "/albums", {"albumName": name})
+
+    def add_assets_to_album(self, album_id: str, asset_ids: list) -> dict:
+        return self._request("PUT", f"/albums/{album_id}/assets", {"ids": asset_ids})
+
+    def search_asset_by_filename(self, filename: str) -> str | None:
+        """Best-effort search for an asset by original filename."""
+        try:
+            results = self._request("POST", "/search/metadata", {
+                "originalFileName": filename,
+                "size": 5,
+            })
+            assets = results.get("assets", {}).get("items", []) if isinstance(results, dict) else []
+            if assets:
+                return assets[0].get("id")
+        except Exception:
+            pass
+        return None
+
+
+def load_settings() -> dict:
+    defaults = {
+        "output_mode": "csv",
+        "immich_url": "",
+        "immich_api_key": "",
+        "path_map_arclens": "",
+        "path_map_immich": "",
+    }
+    if SETTINGS_FILE.exists():
+        try:
+            data = json.loads(SETTINGS_FILE.read_text())
+            defaults.update(data)
+        except Exception:
+            pass
+    return defaults
+
+
+def save_settings(data: dict):
+    SETTINGS_FILE.write_text(json.dumps(data, indent=2))
 
 def resolve_root_path(raw: str, log_fn=None) -> Path:
     r"""
@@ -376,7 +456,7 @@ class AnalysisWorker(QThread):
     finished = pyqtSignal()
     result_written = pyqtSignal(str)
 
-    def __init__(self, videos, mode, zones, color, variance, output_csv):
+    def __init__(self, videos, mode, zones, color, variance, output_csv, immich_config=None):
         super().__init__()
         self.videos = videos
         self.mode = mode
@@ -385,7 +465,17 @@ class AnalysisWorker(QThread):
         self.color = color
         self.variance = variance
         self.output_csv = output_csv
+        self.immich_config = immich_config or {}
         self._running = True
+        self._immich_client = None
+        if self.immich_config.get("enabled"):
+            try:
+                self._immich_client = ImmichClient(
+                    self.immich_config["url"],
+                    self.immich_config["api_key"],
+                )
+            except Exception:
+                pass
 
     def stop(self):
         self._running = False
@@ -407,6 +497,19 @@ class AnalysisWorker(QThread):
                 self.result_written.emit(str(video_path))
                 df = pd.DataFrame(results)
                 df.to_csv(self.output_csv, index=False)
+                # Immich integration
+                if self._immich_client and self.immich_config.get("album_id"):
+                    try:
+                        asset_id = self._immich_client.search_asset_by_filename(Path(video_path).name)
+                        if asset_id:
+                            self._immich_client.add_assets_to_album(
+                                self.immich_config["album_id"], [asset_id]
+                            )
+                            self.log.emit(f"Added to Immich album: {Path(video_path).name}")
+                        else:
+                            self.log.emit(f"Immich: asset not found for {Path(video_path).name}")
+                    except Exception as e:
+                        self.log.emit(f"Immich error: {e}")
 
         self.finished.emit()
 
@@ -577,8 +680,8 @@ class MainWindow(QMainWindow):
         # About button on its own row, right-aligned
         about_row = QHBoxLayout()
         about_row.addStretch()
-        self.about_btn = QPushButton("About")
-        self.about_btn.clicked.connect(self.show_about)
+        self.about_btn = QPushButton("Settings")
+        self.about_btn.clicked.connect(self.show_settings)
         about_row.addWidget(self.about_btn)
         layout.addLayout(about_row)
 
@@ -664,6 +767,22 @@ class MainWindow(QMainWindow):
         self.camera_list.setMaximumHeight(120)
         self.camera_list.itemChanged.connect(self.update_run_button_state)
         right_col.addWidget(self.camera_list)
+
+        # Output mode
+        output_row = QHBoxLayout()
+        output_row.addWidget(QLabel("Output:"))
+        self.output_combo = QComboBox()
+        self.output_combo.addItems(["CSV file", "Immich album"])
+        settings = load_settings()
+        self.output_combo.setCurrentIndex(0 if settings.get("output_mode") == "csv" else 1)
+        self.output_combo.currentIndexChanged.connect(self.on_output_mode_changed)
+        output_row.addWidget(self.output_combo)
+        self.output_detail_btn = QPushButton("Choose...")
+        self.output_detail_btn.clicked.connect(self.on_output_detail)
+        output_row.addWidget(self.output_detail_btn)
+        right_col.addLayout(output_row)
+        self.immich_album_id = None
+        self.immich_album_name = ""
 
         right_col.addStretch()
         controls_row.addLayout(right_col, stretch=1)
@@ -793,38 +912,154 @@ class MainWindow(QMainWindow):
                 closest = name
         return closest
 
-    def show_about(self):
-        about = QMessageBox(self)
-        about.setWindowTitle("About ArcLens")
-        about.setIcon(QMessageBox.Icon.Information)
-        if APP_ICON.exists():
-            about.setIconPixmap(QPixmap(str(APP_ICON)).scaled(64, 64, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+    def show_settings(self):
+        from PyQt6.QtWidgets import QDialog, QFormLayout, QDialogButtonBox
+        settings = load_settings()
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Settings")
+        dlg.setMinimumWidth(480)
+        form = QFormLayout(dlg)
 
-        text = f"""<h2>ArcLens</h2>
-<p><b>Version:</b> {APP_VERSION}</p>
-<p>A desktop tool for analyzing archived security camera footage.</p>
-<p><b>Legal Note:</b> ArcLens is an independent tool and is not affiliated with, endorsed by, or sponsored by any camera system manufacturer. This software is designed to help analyze footage that has been archived from security camera systems.</p>
-<hr>
-<p><b>License:</b> MIT License</p>
-<p>Copyright (c) 2026 pyromra</p>
-<p>Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:</p>
-<p>The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.</p>
-<p>THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.</p>
-<hr>
-<p><b>AI Disclosure:</b> This application was created with the assistance of AI (Grok by xAI). 
-The design, code structure, and implementation were guided by AI tools while being 
-reviewed and directed by the author. This is disclosed in the interest of transparency.</p>
-<p>Source: <a href="https://github.com/pyromra/ArcLens">github.com/pyromra/ArcLens</a></p>
-"""
-        about.setText(text)
-        about.setTextFormat(Qt.TextFormat.RichText)
-        about.exec()
+        # Default output mode
+        mode_combo = QComboBox()
+        mode_combo.addItems(["CSV file", "Immich album"])
+        mode_combo.setCurrentIndex(0 if settings.get("output_mode") == "csv" else 1)
+        form.addRow("Default Output Mode:", mode_combo)
+
+        # Immich connection
+        url_edit = QLineEdit(settings.get("immich_url", ""))
+        url_edit.setPlaceholderText("https://immich.example.com")
+        form.addRow("Immich Server URL:", url_edit)
+
+        key_edit = QLineEdit(settings.get("immich_api_key", ""))
+        key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        key_edit.setPlaceholderText("API key")
+        form.addRow("Immich API Key:", key_edit)
+
+        test_btn = QPushButton("Test Connection")
+        def do_test():
+            try:
+                client = ImmichClient(url_edit.text().strip(), key_edit.text().strip())
+                if client.test_connection():
+                    QMessageBox.information(dlg, "Immich", "Connection successful.")
+                else:
+                    QMessageBox.warning(dlg, "Immich", "Connection failed.")
+            except Exception as e:
+                QMessageBox.warning(dlg, "Immich", str(e))
+        test_btn.clicked.connect(do_test)
+        form.addRow("", test_btn)
+
+        # Path mapping
+        map_arclens = QLineEdit(settings.get("path_map_arclens", ""))
+        map_arclens.setPlaceholderText("/mnt/cameras")
+        form.addRow("ArcLens path prefix:", map_arclens)
+
+        map_immich = QLineEdit(settings.get("path_map_immich", ""))
+        map_immich.setPlaceholderText("/data/library")
+        form.addRow("Immich path prefix:", map_immich)
+
+        # About section
+        about_label = QLabel(
+            f"<b>ArcLens v{APP_VERSION}</b><br>"
+            "Open-source MIT license.<br>"
+            "AI was used in development for transparency.<br><br>"
+            "<b>Legal Note:</b> ArcLens is an independent tool and is not affiliated with, "
+            "endorsed by, or sponsored by any camera system manufacturer."
+        )
+        about_label.setWordWrap(True)
+        form.addRow(about_label)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        form.addRow(buttons)
+
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            new_settings = {
+                "output_mode": "csv" if mode_combo.currentIndex() == 0 else "immich",
+                "immich_url": url_edit.text().strip(),
+                "immich_api_key": key_edit.text().strip(),
+                "path_map_arclens": map_arclens.text().strip(),
+                "path_map_immich": map_immich.text().strip(),
+            }
+            save_settings(new_settings)
+            # Update main window dropdown to match
+            self.output_combo.setCurrentIndex(0 if new_settings["output_mode"] == "csv" else 1)
+            self.log.append("Settings saved.")
+
+    def on_output_mode_changed(self, idx):
+        if idx == 0:
+            self.output_detail_btn.setText("Choose file...")
+        else:
+            self.output_detail_btn.setText("Select album...")
+
+    def on_output_detail(self):
+        if self.output_combo.currentIndex() == 0:
+            # CSV file picker (existing behavior handled at start)
+            path, _ = QFileDialog.getSaveFileName(self, "Choose CSV output", "ArcLens_detections.csv", "CSV (*.csv)")
+            if path:
+                self._csv_override = path
+                self.log.append(f"CSV output: {path}")
+        else:
+            self.select_immich_album()
+
+    def select_immich_album(self):
+        settings = load_settings()
+        url = settings.get("immich_url", "").strip()
+        key = settings.get("immich_api_key", "").strip()
+        if not url or not key:
+            QMessageBox.warning(self, "Immich", "Set Immich URL and API key in Settings first.")
+            return
+        try:
+            client = ImmichClient(url, key)
+            albums = client.list_albums()
+        except Exception as e:
+            QMessageBox.warning(self, "Immich", f"Could not load albums: {e}")
+            return
+
+        from PyQt6.QtWidgets import QDialog, QDialogButtonBox, QFormLayout
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Select Immich Album")
+        form = QFormLayout(dlg)
+
+        existing_radio = QRadioButton("Use existing album")
+        existing_radio.setChecked(True)
+        form.addRow(existing_radio)
+        album_combo = QComboBox()
+        for a in albums:
+            album_combo.addItem(a.get("albumName", "Unnamed"), a.get("id"))
+        form.addRow(album_combo)
+
+        new_radio = QRadioButton("Create new album")
+        form.addRow(new_radio)
+        new_name = QLineEdit()
+        new_name.setPlaceholderText("Album name")
+        form.addRow(new_name)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        form.addRow(buttons)
+
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            if new_radio.isChecked():
+                name = new_name.text().strip()
+                if not name:
+                    QMessageBox.warning(self, "Immich", "Enter an album name.")
+                    return
+                try:
+                    created = client.create_album(name)
+                    self.immich_album_id = created.get("id")
+                    self.immich_album_name = name
+                    self.log.append(f"Created Immich album: {name}")
+                except Exception as e:
+                    QMessageBox.warning(self, "Immich", f"Could not create album: {e}")
+                    return
+            else:
+                self.immich_album_id = album_combo.currentData()
+                self.immich_album_name = album_combo.currentText()
+                self.log.append(f"Selected Immich album: {self.immich_album_name}")
+
 
     def on_start_date_changed(self, date):
         self.end_date.setMinimumDate(date)
@@ -1142,7 +1377,16 @@ reviewed and directed by the author. This is disclosed in the interest of transp
         self.run_btn.setEnabled(False)
         self.status.setText("Analyzing...")
 
-        self.worker = AnalysisWorker(videos, mode, zones, self.selected_color, self.color_variance, output_csv)
+        immich_config = {}
+        if self.output_combo.currentIndex() == 1 and self.immich_album_id:
+            settings = load_settings()
+            immich_config = {
+                "enabled": True,
+                "url": settings.get("immich_url", ""),
+                "api_key": settings.get("immich_api_key", ""),
+                "album_id": self.immich_album_id,
+            }
+        self.worker = AnalysisWorker(videos, mode, zones, self.selected_color, self.color_variance, output_csv, immich_config)
         self.worker.progress.connect(lambda cur, tot: self.progress.setValue(cur))
         self.worker.log.connect(self.log.append)
         self.worker.result_written.connect(lambda v: self.log.append(f"Hit: {Path(v).name}"))
