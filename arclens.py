@@ -249,6 +249,10 @@ class ZoneCanvas(QLabel):
     def __init__(self):
         super().__init__()
         self.file_logger, self.log_file_path = setup_file_logger()
+        # In-memory reference frame cache (max 5 entries, no disk writes)
+        self._frame_cache = {}
+        self._frame_cache_order = []
+        self._FRAME_CACHE_MAX = 5
         self.setMinimumSize(960, 540)
         self.setStyleSheet("background: #222; border: 1px solid #555;")
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1190,6 +1194,25 @@ class MainWindow(QMainWindow):
         if path:
             self.root_input.setText(path)
 
+    def _get_cached_frame(self, path: str):
+        """Return a cached frame or None. Maintains a small LRU of 5 frames in memory only."""
+        if path in self._frame_cache:
+            # Move to end (most recently used)
+            self._frame_cache_order.remove(path)
+            self._frame_cache_order.append(path)
+            return self._frame_cache[path]
+        return None
+
+    def _cache_frame(self, path: str, frame):
+        """Store a frame in the in-memory LRU cache. Never writes to disk."""
+        if path in self._frame_cache:
+            self._frame_cache_order.remove(path)
+        elif len(self._frame_cache_order) >= self._FRAME_CACHE_MAX:
+            oldest = self._frame_cache_order.pop(0)
+            self._frame_cache.pop(oldest, None)
+        self._frame_cache[path] = frame.copy()
+        self._frame_cache_order.append(path)
+
     def select_reference(self):
         raw = self.root_input.text().strip()
         resolved = resolve_root_path(raw, self.log.append)
@@ -1198,21 +1221,44 @@ class MainWindow(QMainWindow):
             self, "Select Reference Video", start_dir,
             "Video Files (*.mp4 *.mkv *.avi *.mov *.ts *.m4v)"
         )
-        if path:
-            self.reference_path = Path(path)
+        if not path:
+            return
+
+        self.status.setText("Loading frame…")
+        self.log.append(f"Loading reference frame: {Path(path).name}")
+        QApplication.processEvents()
+
+        # Try cache first (instant)
+        cached = self._get_cached_frame(path)
+        if cached is not None:
+            frame = cached
+            ret = True
+            self.log.append("Used cached frame")
+        else:
             cap = cv2.VideoCapture(str(path))
+            # Prefer a slightly later frame if available (avoids slow container start)
+            cap.set(cv2.CAP_PROP_POS_FRAMES, 15)
             ret, frame = cap.read()
+            if not ret:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                ret, frame = cap.read()
             cap.release()
             if ret:
-                self.current_frame = frame
-                self.canvas.set_frame(frame)
-                self.canvas.clear_zones()
-                self.zones = {"inclusion": [], "exclusion": []}
-                self.dropper_btn.setEnabled(True)
-                self.sample_btn.setEnabled(True)
-                self.log.append(f"Loaded reference: {path}")
-            else:
-                self.log.append(f"Could not read frame from: {path}")
+                self._cache_frame(path, frame)
+
+        if ret:
+            self.reference_path = Path(path)
+            self.current_frame = frame
+            self.canvas.set_frame(frame)
+            self.canvas.clear_zones()
+            self.zones = {"inclusion": [], "exclusion": []}
+            self.dropper_btn.setEnabled(True)
+            self.sample_btn.setEnabled(True)
+            self.status.setText("Ready")
+            self.log.append(f"Loaded reference: {path}")
+        else:
+            self.status.setText("Ready")
+            self.log.append(f"Could not read frame from: {path}")
 
     def get_selected_cameras(self):
         selected = []
