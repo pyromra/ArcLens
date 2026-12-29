@@ -56,7 +56,11 @@ def setup_file_logger() -> logging.Logger:
     logger.handlers.clear()
     fh = logging.FileHandler(log_path, encoding="utf-8")
     fh.setFormatter(logging.Formatter("%(asctime)s  %(message)s", datefmt="%H:%M:%S"))
+    fh.flush = lambda: None  # placeholder, real flush below
     logger.addHandler(fh)
+    # Force immediate writes
+    for h in logger.handlers:
+        h.flush()
     logger.info(f"=== ArcLens session started ===")
     logger.info(f"Log file: {log_path}")
     return logger, log_path
@@ -922,6 +926,8 @@ class MainWindow(QMainWindow):
             _orig_append(msg)
             try:
                 self.file_logger.info(str(msg))
+                for h in self.file_logger.handlers:
+                    h.flush()
             except Exception:
                 pass
         self.log.append = _logging_append
@@ -1302,23 +1308,36 @@ class MainWindow(QMainWindow):
         from PyQt6.QtCore import QThread, pyqtSignal
         class _FrameLoader(QThread):
             done = pyqtSignal(object, bool)
+            status = pyqtSignal(str)
             def __init__(self, video_path):
                 super().__init__()
                 self.video_path = video_path
             def run(self):
+                import time
+                start = time.time()
+                self.status.emit("Opening video…")
                 try:
                     cap = cv2.VideoCapture(self.video_path)
+                    if not cap.isOpened():
+                        self.status.emit("Could not open video")
+                        self.done.emit(None, False)
+                        return
+                    self.status.emit("Seeking to frame…")
                     cap.set(cv2.CAP_PROP_POS_FRAMES, 15)
                     ret, frame = cap.read()
                     if not ret:
                         cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                         ret, frame = cap.read()
                     cap.release()
+                    elapsed = time.time() - start
+                    self.status.emit(f"Frame read in {elapsed:.1f}s")
                     self.done.emit(frame if ret else None, ret)
-                except Exception:
+                except Exception as e:
+                    self.status.emit(f"Frame load error: {e}")
                     self.done.emit(None, False)
 
         self._frame_loader = _FrameLoader(path)
+        self._frame_loader.status.connect(self.log.append)
         self._frame_loader.done.connect(lambda frame, ok: self._on_frame_loaded(path, frame, ok))
         self._frame_loader.start()
 
