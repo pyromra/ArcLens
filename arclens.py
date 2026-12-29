@@ -488,6 +488,7 @@ class AnalysisWorker(QThread):
     log = pyqtSignal(str)
     finished = pyqtSignal()
     result_written = pyqtSignal(str)
+    hit_count = pyqtSignal(int)
 
     def __init__(self, videos, mode, zones, color, variance, output_csv, immich_config=None):
         super().__init__()
