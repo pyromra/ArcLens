@@ -133,6 +133,7 @@ def load_settings() -> dict:
         "immich_api_key": "",
         "path_map_arclens": "",
         "path_map_immich": "",
+        "default_root_path": str(DEFAULT_ROOT),
     }
     if SETTINGS_FILE.exists():
         try:
@@ -695,10 +696,10 @@ class MainWindow(QMainWindow):
         mode_group = QGroupBox("Detection Mode")
         mode_layout = QVBoxLayout()
         self.mode_group = QButtonGroup()
-        modes = ["Color", "Motion in Zone", "Person/Car in Zone", "Person/Car + Color"]
+        modes = ["Motion in Zone", "Color", "Person/Car in Zone", "Person/Car + Color"]
         for i, m in enumerate(modes):
             rb = QRadioButton(m)
-            if i == 2:
+            if i == 0:
                 rb.setChecked(True)
             self.mode_group.addButton(rb, i)
             mode_layout.addWidget(rb)
@@ -711,7 +712,8 @@ class MainWindow(QMainWindow):
         # Blue area: Root Path
         root_layout = QHBoxLayout()
         root_layout.addWidget(QLabel("Root Path:"))
-        self.root_input = QLineEdit(str(DEFAULT_ROOT))
+        settings = load_settings()
+        self.root_input = QLineEdit(settings.get("default_root_path", str(DEFAULT_ROOT)))
         self.root_input.setPlaceholderText("/mnt/cameras  or  smb://server/share  or  //server/share")
         root_layout.addWidget(self.root_input)
         self.root_btn = QPushButton("Browse...")
@@ -867,8 +869,9 @@ class MainWindow(QMainWindow):
 
         run_layout = QHBoxLayout()
         self.run_btn = QPushButton("Start Analysis")
-        self.run_btn.clicked.connect(self.start_analysis)
+        self.run_btn.clicked.connect(self.on_run_or_abort)
         self.run_btn.setEnabled(False)
+        self._analyzing = False
         run_layout.addWidget(self.run_btn)
         self.progress = QProgressBar()
         run_layout.addWidget(self.progress)
@@ -926,6 +929,11 @@ class MainWindow(QMainWindow):
         mode_combo.setCurrentIndex(0 if settings.get("output_mode") == "csv" else 1)
         form.addRow("Default Output Mode:", mode_combo)
 
+        # Default root path
+        root_edit = QLineEdit(settings.get("default_root_path", str(DEFAULT_ROOT)))
+        root_edit.setPlaceholderText("/mnt/cameras or smb://server/share")
+        form.addRow("Default Root Path:", root_edit)
+
         # Immich connection
         url_edit = QLineEdit(settings.get("immich_url", ""))
         url_edit.setPlaceholderText("https://immich.example.com")
@@ -981,10 +989,12 @@ class MainWindow(QMainWindow):
                 "immich_api_key": key_edit.text().strip(),
                 "path_map_arclens": map_arclens.text().strip(),
                 "path_map_immich": map_immich.text().strip(),
+                "default_root_path": root_edit.text().strip() or str(DEFAULT_ROOT),
             }
             save_settings(new_settings)
-            # Update main window dropdown to match
+            # Update main window
             self.output_combo.setCurrentIndex(0 if new_settings["output_mode"] == "csv" else 1)
+            self.root_input.setText(new_settings["default_root_path"])
             self.log.append("Settings saved.")
 
     def on_output_mode_changed(self, idx):
@@ -1296,6 +1306,19 @@ class MainWindow(QMainWindow):
                 self.gallery.addItem(item)
         self.log.append(f"Extracted {self.gallery.count()} items")
 
+    def on_run_or_abort(self):
+        if self._analyzing:
+            self.abort_analysis()
+        else:
+            self.start_analysis()
+
+    def abort_analysis(self):
+        if hasattr(self, "worker") and self.worker is not None:
+            self.worker.stop()
+            self.log.append("Abort requested...")
+        self.run_btn.setText("Start Analysis")
+        self._analyzing = False
+
     def start_analysis(self):
         selected_cameras = self.get_selected_cameras()
         if not selected_cameras:
@@ -1382,7 +1405,9 @@ class MainWindow(QMainWindow):
         zones = self.zones
         self.progress.setMaximum(len(videos))
         self.progress.setValue(0)
-        self.run_btn.setEnabled(False)
+        self.run_btn.setText("Abort")
+        self.run_btn.setEnabled(True)
+        self._analyzing = True
         self.status.setText("Analyzing...")
 
         immich_config = {}
@@ -1402,7 +1427,9 @@ class MainWindow(QMainWindow):
         self.worker.start()
 
     def on_analysis_finished(self):
+        self.run_btn.setText("Start Analysis")
         self.run_btn.setEnabled(True)
+        self._analyzing = False
         self.status.setText("Finished")
         self.log.append("Analysis complete.")
         self.progress.setValue(self.progress.maximum())
