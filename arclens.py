@@ -772,7 +772,7 @@ class MainWindow(QMainWindow):
         output_row = QHBoxLayout()
         output_row.addWidget(QLabel("Output:"))
         self.output_combo = QComboBox()
-        self.output_combo.addItems(["CSV file", "Immich album"])
+        self.output_combo.addItems(["CSV file", "Immich Album"])
         settings = load_settings()
         self.output_combo.setCurrentIndex(0 if settings.get("output_mode") == "csv" else 1)
         self.output_combo.currentIndexChanged.connect(self.on_output_mode_changed)
@@ -922,7 +922,7 @@ class MainWindow(QMainWindow):
 
         # Default output mode
         mode_combo = QComboBox()
-        mode_combo.addItems(["CSV file", "Immich album"])
+        mode_combo.addItems(["CSV file", "Immich Album"])
         mode_combo.setCurrentIndex(0 if settings.get("output_mode") == "csv" else 1)
         form.addRow("Default Output Mode:", mode_combo)
 
@@ -1313,16 +1313,24 @@ class MainWindow(QMainWindow):
         start_dt = datetime(start.year, start.month, start.day)
         end_dt = datetime(end.year, end.month, end.day)
 
-        default_name = f"ArcLens_{start.strftime('%Y-%m-%d')}_to_{end.strftime('%Y-%m-%d')}.csv"
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Save Detection Results",
-            str(Path.cwd() / default_name),
-            "CSV Files (*.csv);;All Files (*)"
-        )
-        if not path:
-            self.log.append("Export cancelled.")
-            return
-        output_csv = Path(path)
+        # Only prompt for CSV when CSV mode is selected
+        if self.output_combo.currentIndex() == 0:
+            default_name = f"ArcLens_{start.strftime('%Y-%m-%d')}_to_{end.strftime('%Y-%m-%d')}.csv"
+            path, _ = QFileDialog.getSaveFileName(
+                self, "Save Detection Results",
+                str(Path.cwd() / default_name),
+                "CSV Files (*.csv);;All Files (*)"
+            )
+            if not path:
+                self.log.append("Export cancelled.")
+                return
+            output_csv = Path(path)
+        else:
+            # Immich mode: still write a local CSV as a silent fallback log
+            output_csv = Path.cwd() / f"ArcLens_immich_log_{start.strftime('%Y-%m-%d')}.csv"
+            if not self.immich_album_id:
+                self.log.append("Select an Immich album first.")
+                return
 
         video_exts = {".mp4", ".mkv", ".avi", ".mov", ".ts", ".m4v", ".wmv"}
         videos = []
