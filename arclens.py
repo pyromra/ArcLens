@@ -916,6 +916,15 @@ class MainWindow(QMainWindow):
         self.log = QTextEdit()
         self.log.setReadOnly(True)
         layout.addWidget(self.log)
+        # Forward every screen log line to the file logger
+        _orig_append = self.log.append
+        def _logging_append(msg):
+            _orig_append(msg)
+            try:
+                self.file_logger.info(str(msg))
+            except Exception:
+                pass
+        self.log.append = _logging_append
 
         self.current_frame = None
         self.reference_path = None
@@ -1286,34 +1295,52 @@ class MainWindow(QMainWindow):
         # Try cache first (instant)
         cached = self._get_cached_frame(path)
         if cached is not None:
-            frame = cached
-            ret = True
-            self.log.append("Used cached frame")
-        else:
-            cap = cv2.VideoCapture(str(path))
-            # Prefer a slightly later frame if available (avoids slow container start)
-            cap.set(cv2.CAP_PROP_POS_FRAMES, 15)
-            ret, frame = cap.read()
-            if not ret:
-                cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                ret, frame = cap.read()
-            cap.release()
-            if ret:
-                self._cache_frame(path, frame)
+            self._apply_reference_frame(path, cached, from_cache=True)
+            return
 
-        if ret:
-            self.reference_path = Path(path)
-            self.current_frame = frame
-            self.canvas.set_frame(frame)
-            self.canvas.clear_zones()
-            self.zones = {"inclusion": [], "exclusion": []}
-            self.dropper_btn.setEnabled(True)
-            self.sample_btn.setEnabled(True)
-            self.status.setText("Ready")
-            self.log.append(f"Loaded reference: {path}")
+        # Load in background so the UI does not freeze on slow/network files
+        from PyQt6.QtCore import QThread, pyqtSignal
+        class _FrameLoader(QThread):
+            done = pyqtSignal(object, bool)
+            def __init__(self, video_path):
+                super().__init__()
+                self.video_path = video_path
+            def run(self):
+                try:
+                    cap = cv2.VideoCapture(self.video_path)
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, 15)
+                    ret, frame = cap.read()
+                    if not ret:
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                        ret, frame = cap.read()
+                    cap.release()
+                    self.done.emit(frame if ret else None, ret)
+                except Exception:
+                    self.done.emit(None, False)
+
+        self._frame_loader = _FrameLoader(path)
+        self._frame_loader.done.connect(lambda frame, ok: self._on_frame_loaded(path, frame, ok))
+        self._frame_loader.start()
+
+    def _on_frame_loaded(self, path, frame, ok):
+        if ok and frame is not None:
+            self._cache_frame(path, frame)
+            self._apply_reference_frame(path, frame, from_cache=False)
         else:
             self.status.setText("Ready")
             self.log.append(f"Could not read frame from: {path}")
+
+    def _apply_reference_frame(self, path, frame, from_cache=False):
+        self.reference_path = Path(path)
+        self.current_frame = frame
+        self.canvas.set_frame(frame)
+        self.canvas.clear_zones()
+        self.zones = {"inclusion": [], "exclusion": []}
+        self.dropper_btn.setEnabled(True)
+        self.sample_btn.setEnabled(True)
+        self.status.setText("Ready")
+        src = " (cached)" if from_cache else ""
+        self.log.append(f"Loaded reference{src}: {path}")
 
     def get_selected_cameras(self):
         selected = []
