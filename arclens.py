@@ -249,10 +249,13 @@ class ZoneCanvas(QLabel):
     def __init__(self):
         super().__init__()
         self.file_logger, self.log_file_path = setup_file_logger()
-        # In-memory reference frame cache (max 5 entries, no disk writes)
-        self._frame_cache = {}
-        self._frame_cache_order = []
+        # Persistent reference frame cache (max 5 frames on disk + memory)
+        self._frame_cache_dir = Path("cache") / "frames"
+        self._frame_cache_dir.mkdir(parents=True, exist_ok=True)
+        self._frame_cache = {}          # path -> numpy frame (memory)
+        self._frame_cache_order = []    # LRU order
         self._FRAME_CACHE_MAX = 5
+        self._restore_last_frame()
         self.setMinimumSize(960, 540)
         self.setStyleSheet("background: #222; border: 1px solid #555;")
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1194,24 +1197,84 @@ class MainWindow(QMainWindow):
         if path:
             self.root_input.setText(path)
 
+    def _cache_key(self, path: str) -> str:
+        """Safe filename key from a video path."""
+        import hashlib
+        return hashlib.md5(path.encode()).hexdigest()[:16]
+
     def _get_cached_frame(self, path: str):
-        """Return a cached frame or None. Maintains a small LRU of 5 frames in memory only."""
+        """Return a cached frame from memory or disk, or None."""
         if path in self._frame_cache:
-            # Move to end (most recently used)
             self._frame_cache_order.remove(path)
             self._frame_cache_order.append(path)
             return self._frame_cache[path]
+        # Try disk
+        key = self._cache_key(path)
+        img_path = self._frame_cache_dir / f"{key}.jpg"
+        meta_path = self._frame_cache_dir / f"{key}.txt"
+        if img_path.exists() and meta_path.exists():
+            try:
+                if meta_path.read_text().strip() == path:
+                    frame = cv2.imread(str(img_path))
+                    if frame is not None:
+                        self._cache_frame(path, frame, write_disk=False)
+                        return frame
+            except Exception:
+                pass
         return None
 
-    def _cache_frame(self, path: str, frame):
-        """Store a frame in the in-memory LRU cache. Never writes to disk."""
+    def _cache_frame(self, path: str, frame, write_disk=True):
+        """Store a frame in memory and (optionally) on disk. Keeps at most 5."""
         if path in self._frame_cache:
             self._frame_cache_order.remove(path)
         elif len(self._frame_cache_order) >= self._FRAME_CACHE_MAX:
             oldest = self._frame_cache_order.pop(0)
             self._frame_cache.pop(oldest, None)
+            # Remove oldest from disk
+            old_key = self._cache_key(oldest)
+            for ext in (".jpg", ".txt"):
+                p = self._frame_cache_dir / f"{old_key}{ext}"
+                p.unlink(missing_ok=True)
         self._frame_cache[path] = frame.copy()
         self._frame_cache_order.append(path)
+
+        if write_disk:
+            key = self._cache_key(path)
+            img_path = self._frame_cache_dir / f"{key}.jpg"
+            meta_path = self._frame_cache_dir / f"{key}.txt"
+            # Compress reasonably so files stay small
+            cv2.imwrite(str(img_path), frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+            meta_path.write_text(path)
+            # Record this as the last-used frame
+            (self._frame_cache_dir / "last.txt").write_text(path)
+
+    def _restore_last_frame(self):
+        """On startup, restore the most recent reference frame if it still exists."""
+        last_file = self._frame_cache_dir / "last.txt"
+        if not last_file.exists():
+            return
+        try:
+            last_path = last_file.read_text().strip()
+            if not last_path or not Path(last_path).exists():
+                return
+            frame = self._get_cached_frame(last_path)
+            if frame is not None:
+                self.reference_path = Path(last_path)
+                self.current_frame = frame
+                # Canvas may not be built yet; store and apply after UI is ready
+                self._pending_restore_frame = frame
+                self._pending_restore_path = last_path
+        except Exception:
+            pass
+
+    def _apply_pending_restore(self):
+        """Apply a restored frame once the canvas exists."""
+        if hasattr(self, "_pending_restore_frame") and self._pending_restore_frame is not None:
+            self.canvas.set_frame(self._pending_restore_frame)
+            self.dropper_btn.setEnabled(True)
+            self.sample_btn.setEnabled(True)
+            self.log.append(f"Restored last reference frame: {Path(self._pending_restore_path).name}")
+            self._pending_restore_frame = None
 
     def select_reference(self):
         raw = self.root_input.text().strip()
