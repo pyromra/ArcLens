@@ -654,6 +654,15 @@ class AnalysisWorker(QThread):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
+        # Set up file logging first so crashes are captured
+        self.file_logger, self.log_file_path = setup_file_logger()
+        # Persistent reference frame cache (max 5 frames on disk + memory)
+        self._frame_cache_dir = Path("cache") / "frames"
+        self._frame_cache_dir.mkdir(parents=True, exist_ok=True)
+        self._frame_cache = {}
+        self._frame_cache_order = []
+        self._FRAME_CACHE_MAX = 5
+        self._restore_last_frame()
         self.setWindowTitle("ArcLens")
         self.resize(1280, 800)
         if APP_ICON.exists():
