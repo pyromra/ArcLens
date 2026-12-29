@@ -924,8 +924,6 @@ class MainWindow(QMainWindow):
         self.progress = QProgressBar()
         run_layout.addWidget(self.progress)
         self.status = QLabel("Ready")
-        # Show where logs are going so the user can find them
-        self.log.append(f"Log file: {self.log_file_path}")
         run_layout.addWidget(self.status)
         layout.addLayout(run_layout)
 
@@ -943,6 +941,8 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
         self.log.append = _logging_append
+        # Show where logs are going
+        self.log.append(f"Log file: {self.log_file_path}")
 
         self.current_frame = None
         self.reference_path = None
