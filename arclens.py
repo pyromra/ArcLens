@@ -1149,7 +1149,7 @@ class MainWindow(QMainWindow):
 
     def update_mode_visibility(self):
         mode = self.mode_group.checkedId()
-        self.color_group.setVisible(mode in (0, 3))
+        self.color_group.setVisible(mode in (1, 3))
         self.gallery_group.setVisible(mode in (2, 3))
 
     def select_root(self):
