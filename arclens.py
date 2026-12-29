@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 import time
 import re
 import os
+import logging
 import subprocess
 import multiprocessing as mp
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -32,6 +33,36 @@ APP_VERSION = "1.0.0"
 DEFAULT_ROOT = Path("/mnt/cameras")
 ZONES_FILE = Path("motion_zones.json")
 SETTINGS_FILE = Path("arclens_settings.json")
+
+# ====================== FILE LOGGING ======================
+LOG_DIR = Path("logs")
+LOG_DIR.mkdir(exist_ok=True)
+
+def _rotate_logs(keep=10):
+    logs = sorted(LOG_DIR.glob("arclens_*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for old in logs[keep:]:
+        try:
+            old.unlink()
+        except Exception:
+            pass
+
+def setup_file_logger() -> logging.Logger:
+    _rotate_logs(10)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    log_path = LOG_DIR / f"arclens_{stamp}.log"
+    logger = logging.getLogger("arclens")
+    logger.setLevel(logging.DEBUG)
+    # Clear any existing handlers
+    logger.handlers.clear()
+    fh = logging.FileHandler(log_path, encoding="utf-8")
+    fh.setFormatter(logging.Formatter("%(asctime)s  %(message)s", datefmt="%H:%M:%S"))
+    logger.addHandler(fh)
+    logger.info(f"=== ArcLens session started ===")
+    logger.info(f"Log file: {log_path}")
+    return logger, log_path
+
+# ====================================================
+
 OUTPUT_CSV = Path("detections.csv")
 PROCESS_EVERY_N_FRAMES = 15
 
@@ -217,6 +248,7 @@ class ZoneCanvas(QLabel):
 
     def __init__(self):
         super().__init__()
+        self.file_logger, self.log_file_path = setup_file_logger()
         self.setMinimumSize(960, 540)
         self.setStyleSheet("background: #222; border: 1px solid #555;")
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1441,7 +1473,17 @@ class MainWindow(QMainWindow):
         self.log.append(f"Analysis complete. {count} video(s) flagged.")
         self.progress.setValue(self.progress.maximum())
 
+def _excepthook(exc_type, exc_value, exc_tb):
+    import traceback
+    msg = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+    try:
+        logging.getLogger("arclens").error("UNCAUGHT EXCEPTION:\n" + msg)
+    except Exception:
+        pass
+    sys.__excepthook__(exc_type, exc_value, exc_tb)
+
 if __name__ == "__main__":
+    sys.excepthook = _excepthook
     app = QApplication(sys.argv)
     window = MainWindow()
     window.show()
