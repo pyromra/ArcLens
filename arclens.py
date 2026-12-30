@@ -953,31 +953,35 @@ class MainWindow(QMainWindow):
 
         # Motion sensitivity (only visible for Motion in Zone)
         self.motion_group = QGroupBox("Motion Sensitivity")
+        self.motion_group.setMinimumHeight(70)
         motion_outer = QVBoxLayout()
         motion_layout = QHBoxLayout()
         motion_layout.addWidget(QLabel("Low"))
+        # Slider + default marker stacked so the marker sits under the track
+        slider_col = QVBoxLayout()
+        slider_col.setSpacing(0)
         self.motion_slider = QSlider(Qt.Orientation.Horizontal)
         self.motion_slider.setRange(1, 10)
         self.motion_slider.setValue(5)
         self.motion_slider.setTickPosition(QSlider.TickPosition.TicksBelow)
         self.motion_slider.setTickInterval(1)
-        motion_layout.addWidget(self.motion_slider)
+        slider_col.addWidget(self.motion_slider)
+        # Marker centered under the track (5 is the midpoint of 1-10)
+        marker_row = QHBoxLayout()
+        marker_row.setContentsMargins(0, 0, 0, 0)
+        marker_row.addStretch(1)
+        default_mark = QLabel("▼")
+        default_mark.setStyleSheet("color: #50C8C7; font-size: 10px;")
+        default_mark.setToolTip("Default")
+        marker_row.addWidget(default_mark)
+        marker_row.addStretch(1)
+        slider_col.addLayout(marker_row)
+        motion_layout.addLayout(slider_col)
         motion_layout.addWidget(QLabel("High"))
         self.motion_value = QLabel("5")
         self.motion_slider.valueChanged.connect(lambda v: self.motion_value.setText(str(v)))
         motion_layout.addWidget(self.motion_value)
         motion_outer.addLayout(motion_layout)
-        # Default marker under the slider (5 is the middle of 1-10)
-        marker_row = QHBoxLayout()
-        marker_row.addSpacing(28)  # offset for "Low" label
-        marker_row.addStretch(4)
-        default_mark = QLabel("▼ default")
-        default_mark.setStyleSheet("color: #888; font-size: 10px;")
-        default_mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        marker_row.addWidget(default_mark)
-        marker_row.addStretch(5)
-        marker_row.addSpacing(40)  # offset for High + value
-        motion_outer.addLayout(marker_row)
         self.motion_group.setLayout(motion_outer)
         self.motion_group.setVisible(True)  # default mode is Motion
         right_of_left.addWidget(self.motion_group)
@@ -1429,12 +1433,11 @@ class MainWindow(QMainWindow):
             pass  # stay collapsed until user opens or extract runs
         # Collapse unused space so the window shrinks cleanly
         for w in (self.motion_group, self.color_group, self.gallery_group):
-            w.setSizePolicy(
-                QSizePolicy.Policy.Preferred,
-                QSizePolicy.Policy.Fixed if w.isVisible() else QSizePolicy.Policy.Ignored
-            )
+            if w.isVisible():
+                w.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+            else:
+                w.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         self.layout().activate()
-        QTimer.singleShot(0, self.adjustSize)
 
     def select_root(self):
         path = QFileDialog.getExistingDirectory(self, "Select Root Folder", self.root_input.text())
