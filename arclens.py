@@ -1305,12 +1305,8 @@ class MainWindow(QMainWindow):
         self.log.append(f"Loading reference frame: {Path(path).name}")
         QApplication.processEvents()
 
-        # Try cache first (instant)
-        camera = self._current_camera_name()
-        cached = self._get_cached_frame(camera) if camera else None
-        if cached is not None:
-            self._apply_reference_frame(path, cached, from_cache=True, camera=camera)
-            return
+        # Always load the newly selected file and update the cache for this camera
+        # (cache auto-load only happens when switching cameras in the list)
 
         # Load in background so the UI does not freeze on slow/network files
         from PyQt6.QtCore import QThread, pyqtSignal
