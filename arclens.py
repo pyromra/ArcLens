@@ -935,6 +935,16 @@ class MainWindow(QMainWindow):
         run_layout.addWidget(self.progress)
         self.status = QLabel("Ready")
         run_layout.addWidget(self.status)
+        # Spinner
+        self.spinner = QLabel("")
+        self.spinner.setFixedWidth(24)
+        self.spinner.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        run_layout.addWidget(self.spinner)
+        self._spinner_frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+        self._spinner_idx = 0
+        self._spinner_timer = QTimer()
+        self._spinner_timer.timeout.connect(self._spin)
+        self._spinner_active = False
         layout.addLayout(run_layout)
 
         self.log = QTextEdit()
@@ -1311,6 +1321,7 @@ class MainWindow(QMainWindow):
             return
 
         self.status.setText("Loading frame…")
+        self.show_spinner(True)
         self.log.append(f"Loading reference frame: {Path(path).name}")
         QApplication.processEvents()
 
@@ -1362,6 +1373,7 @@ class MainWindow(QMainWindow):
             self._apply_reference_frame(path, frame, from_cache=False, camera=camera)
         else:
             self.status.setText("Ready")
+            self.show_spinner(False)
             self.log.append(f"Could not read frame from: {path}")
 
     def _apply_reference_frame(self, path, frame, from_cache=False, camera=None):
@@ -1373,6 +1385,7 @@ class MainWindow(QMainWindow):
         self.dropper_btn.setEnabled(True)
         self.sample_btn.setEnabled(True)
         self.status.setText("Ready")
+        self.show_spinner(False)
         src = " (cached)" if from_cache else ""
         cam_note = f" for {camera}" if camera else ""
         self.log.append(f"Loaded reference{src}{cam_note}: {Path(path).name if path else 'cached'}")
@@ -1462,6 +1475,7 @@ class MainWindow(QMainWindow):
 
         self.set_controls_enabled(False)
         self.status.setText("Scanning for cameras...")
+        self.show_spinner(True)
         self.log.append("Scanning for cameras in background (date-aware)...")
 
         self.scan_worker = CameraScanWorker(root, start_dt, end_dt)
@@ -1482,6 +1496,7 @@ class MainWindow(QMainWindow):
         self.set_controls_enabled(True)
         self.cancel_scan_btn.setEnabled(False)
         self.status.setText("Ready")
+        self.show_spinner(False)
         self.update_run_button_state()
 
     def on_zones_updated(self, zones):
@@ -1540,8 +1555,22 @@ class MainWindow(QMainWindow):
             self.log.append("Abort requested...")
         self.run_btn.setText("Start Analysis")
         self._analyzing = False
+        self.show_spinner(False)
         self.set_controls_enabled(True)
         self.canvas.set_drawing_enabled(True)
+
+    def _spin(self):
+        if self._spinner_active:
+            self.spinner.setText(self._spinner_frames[self._spinner_idx])
+            self._spinner_idx = (self._spinner_idx + 1) % len(self._spinner_frames)
+
+    def show_spinner(self, on: bool):
+        self._spinner_active = on
+        if on:
+            self._spinner_timer.start(80)
+        else:
+            self._spinner_timer.stop()
+            self.spinner.setText("")
 
     def start_analysis(self):
         selected_cameras = self.get_selected_cameras()
@@ -1633,6 +1662,7 @@ class MainWindow(QMainWindow):
         self.run_btn.setEnabled(True)
         self._analyzing = True
         self.status.setText("Analyzing...")
+        self.show_spinner(True)
         # Disable other controls and canvas drawing; keep Settings and Abort available
         self.set_controls_enabled(False)
         self.about_btn.setEnabled(True)
@@ -1664,6 +1694,7 @@ class MainWindow(QMainWindow):
         self.run_btn.setEnabled(True)
         self._analyzing = False
         self.status.setText("Finished")
+        self.show_spinner(False)
         self.set_controls_enabled(True)
         self.canvas.set_drawing_enabled(True)
         count = getattr(self, "_last_hit_count", 0)
