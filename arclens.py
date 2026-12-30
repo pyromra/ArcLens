@@ -229,6 +229,74 @@ def resolve_root_path(raw: str, log_fn=None) -> Path:
         return Path(raw)
     return Path(raw)
 
+def parse_video_time_range(path: Path):
+    """Parse UniFi-style filename into (camera, start_dt, end_dt) or None.
+    Example: 'Front Door 12-7-2026, 5.40.18pm EST - 12-7-2026, 5.41.00pm EST'
+    """
+    import re
+    from datetime import datetime
+    name = path.stem
+    # Match: optional camera, date, time am/pm, dash, date, time am/pm
+    m = re.search(
+        r"(.+?)\s+(\d{1,2}-\d{1,2}-\d{4}),\s*(\d{1,2}\.\d{2}\.\d{2})(am|pm)\s+[A-Z]+\s*-\s*"
+        r"(\d{1,2}-\d{1,2}-\d{4}),\s*(\d{1,2}\.\d{2}\.\d{2})(am|pm)",
+        name, re.IGNORECASE
+    )
+    if not m:
+        return None
+    camera = m.group(1).strip()
+    def to_dt(date_s, time_s, ampm):
+        # time is like 5.40.18 -> 5:40:18
+        t = time_s.replace(".", ":")
+        dt_s = f"{date_s} {t} {ampm.upper()}"
+        try:
+            return datetime.strptime(dt_s, "%m-%d-%Y %I:%M:%S %p")
+        except ValueError:
+            return None
+    start = to_dt(m.group(2), m.group(3), m.group(4))
+    end = to_dt(m.group(5), m.group(6), m.group(7))
+    if start is None or end is None or end <= start:
+        return None
+    return camera, start, end
+
+
+def filter_contained_videos(videos, log=None):
+    """Drop videos whose entire time range is contained within another video of the same camera."""
+    parsed = []
+    unparsed = []
+    for v in videos:
+        info = parse_video_time_range(v)
+        if info:
+            parsed.append((v, info[0], info[1], info[2]))
+        else:
+            unparsed.append(v)
+    # Group by camera
+    from collections import defaultdict
+    by_cam = defaultdict(list)
+    for item in parsed:
+        by_cam[item[1]].append(item)
+    keep = list(unparsed)
+    removed = 0
+    for cam, items in by_cam.items():
+        # Sort by duration descending so longer videos are kept first
+        items.sort(key=lambda x: (x[3] - x[2]).total_seconds(), reverse=True)
+        kept_ranges = []
+        for v, c, start, end in items:
+            contained = False
+            for ks, ke in kept_ranges:
+                if start >= ks and end <= ke:
+                    contained = True
+                    break
+            if contained:
+                removed += 1
+            else:
+                keep.append(v)
+                kept_ranges.append((start, end))
+    if log and removed:
+        log(f"Removed {removed} video(s) fully contained within a longer clip")
+    return keep
+
+
 def parse_date_from_string(text: str):
     """Try to extract a datetime from common camera date patterns."""
     patterns = [
@@ -1667,6 +1735,8 @@ class MainWindow(QMainWindow):
         collect(root)
 
         self.log.append(f"Found {len(videos)} videos.")
+        videos = filter_contained_videos(videos, self.log.append)
+        self.log.append(f"{len(videos)} videos after removing contained clips.")
         if not videos:
             return
 
