@@ -571,7 +571,7 @@ class AnalysisWorker(QThread):
     result_written = pyqtSignal(str)
     hit_count = pyqtSignal(int)
 
-    def __init__(self, videos, mode, zones, color, variance, output_csv, immich_config=None):
+    def __init__(self, videos, mode, zones, color, variance, output_csv, immich_config=None, motion_sensitivity=5):
         super().__init__()
         self.videos = videos
         self.mode = mode
@@ -579,6 +579,7 @@ class AnalysisWorker(QThread):
         self.exclusion_zones = zones.get("exclusion", []) if isinstance(zones, dict) else []
         self.color = color
         self.variance = variance
+        self.motion_sensitivity = max(1, min(10, int(motion_sensitivity)))
         self.output_csv = output_csv
         self.immich_config = immich_config or {}
         self._running = True
@@ -701,14 +702,18 @@ class AnalysisWorker(QThread):
                 gray = cv2.GaussianBlur(gray, (21, 21), 0)
                 if prev_gray is not None and prev_gray.shape == gray.shape:
                     diff = cv2.absdiff(prev_gray, gray)
-                    # Higher threshold to ignore compression noise / lighting flicker
-                    _, thresh = cv2.threshold(diff, 40, 255, cv2.THRESH_BINARY)
+                    # Map sensitivity 1 (strict) .. 10 (sensitive) to threshold and area
+                    # 5 is roughly the previous default
+                    sens = self.motion_sensitivity
+                    diff_thresh = int(70 - (sens - 1) * 5)          # 70 down to 25
+                    area_factor = 0.006 - (sens - 1) * 0.0005       # 0.6% down to 0.15%
+                    _, thresh = cv2.threshold(diff, max(15, diff_thresh), 255, cv2.THRESH_BINARY)
                     thresh = cv2.bitwise_and(thresh, thresh, mask=roi_mask)
                     # Remove small noise blobs
                     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
                     thresh = cv2.morphologyEx(thresh, cv2.MORPH_OPEN, kernel)
-                    # Require a meaningful area (scales lightly with resolution)
-                    min_area = max(2500, int(frame_w * frame_h * 0.002))
+                    # Require a meaningful area (scales with resolution and sensitivity)
+                    min_area = max(800, int(frame_w * frame_h * max(0.0008, area_factor)))
                     changed = np.count_nonzero(thresh)
                     if changed > min_area:
                         motion_streak = getattr(self, "_motion_streak", 0) + 1
@@ -887,6 +892,24 @@ class MainWindow(QMainWindow):
         date_layout.addLayout(end_row)
 
         right_of_left.addLayout(date_layout)
+
+        # Motion sensitivity (only visible for Motion in Zone)
+        self.motion_group = QGroupBox("Motion Sensitivity")
+        motion_layout = QHBoxLayout()
+        motion_layout.addWidget(QLabel("Low"))
+        self.motion_slider = QSlider(Qt.Orientation.Horizontal)
+        self.motion_slider.setRange(1, 10)
+        self.motion_slider.setValue(5)
+        self.motion_slider.setTickPosition(QSlider.TickPosition.TicksBelow)
+        self.motion_slider.setTickInterval(1)
+        motion_layout.addWidget(self.motion_slider)
+        motion_layout.addWidget(QLabel("High"))
+        self.motion_value = QLabel("5")
+        self.motion_slider.valueChanged.connect(lambda v: self.motion_value.setText(str(v)))
+        motion_layout.addWidget(self.motion_value)
+        self.motion_group.setLayout(motion_layout)
+        self.motion_group.setVisible(True)  # default mode is Motion
+        right_of_left.addWidget(self.motion_group)
 
         self.start_date.dateChanged.connect(self.on_start_date_changed)
         self.end_date.dateChanged.connect(self.on_end_date_changed)
@@ -1328,8 +1351,17 @@ class MainWindow(QMainWindow):
 
     def update_mode_visibility(self):
         mode = self.mode_group.checkedId()
+        self.motion_group.setVisible(mode == 0)
         self.color_group.setVisible(mode in (1, 3))
         self.gallery_group.setVisible(mode in (2, 3))
+        # Collapse unused space so the window shrinks cleanly
+        for w in (self.motion_group, self.color_group, self.gallery_group):
+            w.setSizePolicy(
+                QSizePolicy.Policy.Preferred,
+                QSizePolicy.Policy.Fixed if w.isVisible() else QSizePolicy.Policy.Ignored
+            )
+        self.layout().activate()
+        QTimer.singleShot(0, self.adjustSize)
 
     def select_root(self):
         path = QFileDialog.getExistingDirectory(self, "Select Root Folder", self.root_input.text())
@@ -1780,7 +1812,7 @@ class MainWindow(QMainWindow):
                 "api_key": settings.get("immich_api_key", ""),
                 "album_id": self.immich_album_id,
             }
-        self.worker = AnalysisWorker(videos, mode, zones, self.selected_color, self.color_variance, output_csv, immich_config)
+        self.worker = AnalysisWorker(videos, mode, zones, self.selected_color, self.color_variance, output_csv, immich_config, self.motion_slider.value())
         self.worker.progress.connect(lambda cur, tot: self.progress.setValue(cur))
         self.worker.log.connect(self.log.append)
         self.worker.result_written.connect(lambda v: self.log.append(f"Hit: {Path(v).name}"))
