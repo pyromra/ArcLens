@@ -292,8 +292,11 @@ def filter_contained_videos(videos, log=None):
             else:
                 keep.append(v)
                 kept_ranges.append((start, end))
-    if log and removed:
-        log(f"Removed {removed} video(s) fully contained within a longer clip")
+    if log:
+        if removed:
+            log(f"Removed {removed} video(s) fully contained within a longer clip")
+        if unparsed:
+            log(f"{len(unparsed)} video(s) had no time range in the filename and were kept")
     return keep
 
 
@@ -499,6 +502,40 @@ class ZoneCanvas(QLabel):
                     return zones, zi
         return None
 
+    def _show_zone_menu(self, pos, shape, point_hit):
+        from PyQt6.QtWidgets import QMenu
+        menu = QMenu(self)
+        if point_hit:
+            zones, zi, pi = point_hit
+            act_del_pt = menu.addAction("Delete point")
+        else:
+            act_del_pt = None
+        if shape:
+            zones_s, zi_s = shape
+            act_del_shape = menu.addAction("Delete shape")
+        else:
+            act_del_shape = None
+        menu.addSeparator()
+        menu.addAction("Cancel")
+        chosen = menu.exec(self.mapToGlobal(pos))
+        if chosen is None:
+            return
+        if act_del_pt and chosen == act_del_pt:
+            self._push_undo()
+            pts = zones[zi]["points"]
+            if len(pts) > 3:
+                pts.pop(pi)
+            else:
+                # Too few points — remove the shape
+                zones.pop(zi)
+            self.zone_updated.emit(self.inclusion_zones + self.exclusion_zones)
+            self.update()
+        elif act_del_shape and chosen == act_del_shape:
+            self._push_undo()
+            zones_s.pop(zi_s)
+            self.zone_updated.emit(self.inclusion_zones + self.exclusion_zones)
+            self.update()
+
     def mousePressEvent(self, event):
         if not getattr(self, "_drawing_enabled", True):
             return
@@ -517,7 +554,8 @@ class ZoneCanvas(QLabel):
             return
 
         edge = self._hit_edge(event.pos())
-        if edge and event.button() == Qt.MouseButton.LeftButton:
+        # Shift+click on an edge adds a point (avoids accidental inserts)
+        if edge and event.button() == Qt.MouseButton.LeftButton and (event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
             zones, zi, insert_at, npt = edge
             self._push_undo()
             zones[zi]["points"].insert(insert_at, npt)
@@ -537,10 +575,16 @@ class ZoneCanvas(QLabel):
                 self._selected = (zones, zi)
                 return
 
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.current_mode = "include"
-        elif event.button() == Qt.MouseButton.RightButton:
+        if event.button() == Qt.MouseButton.RightButton:
+            # Context menu if over a shape; otherwise start exclusion draw
+            shape = self._hit_shape(event.pos())
+            pt = self._hit_point(event.pos())
+            if shape or pt:
+                self._show_zone_menu(event.pos(), shape, pt)
+                return
             self.current_mode = "exclude"
+        elif event.button() == Qt.MouseButton.LeftButton:
+            self.current_mode = "include"
         else:
             return
 
@@ -810,7 +854,7 @@ class AnalysisWorker(QThread):
                             )
                             self.log.emit(f"Added to Immich album: {Path(video_path).name}")
                         else:
-                            self.log.emit(f"Immich: asset not found for {Path(video_path).name}")
+                            self.log.emit(f"Immich: asset not found for {Path(video_path).name}. Check the path mapping in Settings if paths differ.")
                     except Exception as e:
                         self.log.emit(f"Immich error: {e}")
 
@@ -978,10 +1022,8 @@ class CollapsibleSection(QWidget):
         if win is not None:
             win.layout().activate()
             def _fit():
+                # Resize to content but don't force a new minimum that jumps the window
                 win.adjustSize()
-                # Also update minimum size so the user can shrink further if needed
-                hint = win.sizeHint()
-                win.setMinimumSize(max(400, hint.width()), max(200, hint.height()))
             QTimer.singleShot(0, _fit)
 
     def set_open(self, open_: bool):
@@ -1116,6 +1158,7 @@ class MainWindow(QMainWindow):
         start_row = QHBoxLayout()
         start_row.addWidget(QLabel("Start:"))
         self.start_date = QDateEdit(today.addDays(-7))
+        self.start_date.setToolTip("Default is the last 7 days. Change this if you need an older range.")
         self.start_date.setCalendarPopup(True)
         self.start_date.setDisplayFormat("yyyy-MM-dd (ddd)")
         start_row.addWidget(self.start_date)
@@ -1282,7 +1325,7 @@ class MainWindow(QMainWindow):
         ref_layout.addWidget(self.accept_zones_btn)
         self.canvas_group.content_layout.addLayout(ref_layout)
 
-        zone_help = QLabel("Left-drag = inclusion, Right-drag = exclusion  |  Drag inside to move  |  Drag corners to edit  |  Click edge to add point  |  Ctrl+Z = undo")
+        zone_help = QLabel("Left-drag = inclusion  |  Right-drag = exclusion  |  Drag inside to move  |  Drag corners  |  Shift+click edge to add point  |  Right-click shape for menu  |  Ctrl+Z undo")
         zone_help.setStyleSheet("color: #aaa; font-size: 11px;")
         self.canvas_group.content_layout.addWidget(zone_help)
         layout.addWidget(self.canvas_group)
@@ -1337,6 +1380,7 @@ class MainWindow(QMainWindow):
         self.log.append = _logging_append
         # Show where logs are going
         self.log.append(f"Log file: {self.log_file_path}")
+        self.log.append("Zones are kept for this session only, per highlighted camera. Analysis uses the checked cameras.")
 
         self.current_frame = None
         self.reference_path = None
@@ -1455,6 +1499,7 @@ class MainWindow(QMainWindow):
                 "default_root_path": root_edit.text().strip() or str(DEFAULT_ROOT),
             }
             save_settings(new_settings)
+            QMessageBox.information(self, "Settings", "Settings saved.")
             # Update main window
             self.output_combo.setCurrentIndex(0 if new_settings["output_mode"] == "csv" else 1)
             self.root_input.setText(new_settings["default_root_path"])
@@ -1896,6 +1941,7 @@ class MainWindow(QMainWindow):
         self.status.setText("Scanning for cameras...")
         self.show_spinner(True)
         self.log.append("Scanning for cameras in background (date-aware)...")
+        self.log.append("Large or network folders can take several minutes.")
 
         self.scan_worker = CameraScanWorker(root, start_dt, end_dt)
         self.scan_worker.finished.connect(self.on_scan_finished)
@@ -1918,12 +1964,28 @@ class MainWindow(QMainWindow):
         self.show_spinner(False)
         self.update_run_button_state()
 
+    def _update_zone_status(self):
+        cam = self._current_camera_name() or "no camera"
+        inc = len(self.canvas.inclusion_zones)
+        exc = len(self.canvas.exclusion_zones)
+        accepted = bool(self.zones.get("inclusion") or self.zones.get("exclusion"))
+        state = "accepted" if accepted else "not accepted"
+        self.status.setText(f"{cam}: {inc} inclusion, {exc} exclusion ({state})")
+
     def on_zones_updated(self, zones):
         inc = len(self.canvas.inclusion_zones)
         exc = len(self.canvas.exclusion_zones)
         self.log.append(f"Zones updated: {inc} inclusion, {exc} exclusion")
+        self._update_zone_status()
 
     def clear_current_zones(self):
+        reply = QMessageBox.question(
+            self, "Clear Zones",
+            "Clear all zones for the current camera? This cannot be undone except with Undo.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
         self.canvas.clear_zones()
         self.zones = {"inclusion": [], "exclusion": []}
         camera = self._current_camera_name()
@@ -1932,6 +1994,7 @@ class MainWindow(QMainWindow):
             self.log.append(f"Cleared zones for {camera}")
         else:
             self.log.append("Zones cleared")
+        self._update_zone_status()
 
     def accept_zones(self):
         all_z = self.canvas.get_all_zones()
@@ -1946,11 +2009,10 @@ class MainWindow(QMainWindow):
                 "exclusion": [dict(z) for z in all_z["exclusion"]],
             }
             self.log.append(f"Saved zones for {camera}")
-        self.log.append(f"Accepted zones — inclusion: {len(all_z['inclusion'])}, exclusion: {len(all_z['exclusion'])}")
-        for i, z in enumerate(all_z["inclusion"]):
-            self.log.append(f"  Inclusion {i+1}: {z}")
-        for i, z in enumerate(all_z["exclusion"]):
-            self.log.append(f"  Exclusion {i+1}: {z}")
+        cam = camera or "no camera selected"
+        self.log.append(f"Accepted zones for {cam} — inclusion: {len(all_z['inclusion'])}, exclusion: {len(all_z['exclusion'])}")
+        self._update_zone_status()
+        self.status.setText(f"Zones ready for {cam}")
 
     def extract_references(self):
         if self.mode_group.checkedId() not in (2, 3):
@@ -1991,6 +2053,10 @@ class MainWindow(QMainWindow):
         if hasattr(self, "worker") and self.worker is not None:
             self.worker.stop()
             self.log.append("Abort requested...")
+        done = self.progress.value()
+        total = self.progress.maximum()
+        flagged = getattr(self, "_last_hit_count", 0)
+        self.log.append(f"Stopped at {done} of {total}. {flagged} video(s) flagged so far. Partial results were kept.")
         self.run_btn.setText("Start Analysis")
         self._analyzing = False
         self.show_spinner(False)
@@ -2042,8 +2108,9 @@ class MainWindow(QMainWindow):
         else:
             # Immich mode: still write a local CSV as a silent fallback log
             output_csv = Path.cwd() / f"ArcLens_immich_log_{start.strftime('%Y-%m-%d')}.csv"
+            self.log.append(f"Immich mode: a local log CSV will also be written to {output_csv}")
             if not self.immich_album_id:
-                self.log.append("Select an Immich album first.")
+                QMessageBox.warning(self, "Immich", "Select an Immich album first (click Choose...).")
                 return
 
         video_exts = {".mp4", ".mkv", ".avi", ".mov", ".ts", ".m4v", ".wmv"}
@@ -2084,7 +2151,8 @@ class MainWindow(QMainWindow):
                 existing = pd.read_csv(output_csv)
                 if "video" in existing.columns:
                     already_done = set(existing["video"].astype(str))
-                self.log.append(f"Resuming: skipping {len(already_done)} already processed")
+                self.log.append(f"Resuming: skipping {len(already_done)} already processed from the existing output file.")
+                self.log.append("To start fresh, choose a new CSV or a different Immich album.")
             except Exception as e:
                 self.log.append(f"Could not read existing CSV: {e}")
 
@@ -2107,7 +2175,17 @@ class MainWindow(QMainWindow):
             n = len(z.get("points", []))
             self.log.append(f"Inclusion zone: {n} points")
         if mode == 0 and not zones.get("inclusion"):
-            self.log.append("Warning: no inclusion zone — motion will be searched on the full frame")
+            reply = QMessageBox.question(
+                self, "No Inclusion Zone",
+                "No inclusion zone is set for the current camera.\n\n"
+                "Motion will be searched on the FULL FRAME.\n\n"
+                "Continue?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                self.log.append("Analysis cancelled — no inclusion zone.")
+                return
+            self.log.append("Warning: no inclusion zone — searching the full frame")
         self.progress.setMaximum(len(videos))
         self.progress.setValue(0)
         self.run_btn.setText("Abort")
@@ -2123,6 +2201,18 @@ class MainWindow(QMainWindow):
 
         immich_config = {}
         if self.output_combo.currentIndex() == 1 and self.immich_album_id:
+            settings = load_settings()
+            if not settings.get("path_map_arclens") or not settings.get("path_map_immich"):
+                self.log.append("Note: Immich path mapping is not set. Asset lookup may fail if paths differ.")
+            try:
+                client = ImmichClient(settings.get("immich_url", ""), settings.get("immich_api_key", ""))
+                albums = client.list_albums()
+                if not any(a.get("id") == self.immich_album_id for a in albums):
+                    QMessageBox.warning(self, "Immich", "The selected album was not found. Choose it again.")
+                    return
+            except Exception as e:
+                QMessageBox.warning(self, "Immich", f"Could not reach Immich before starting: {e}")
+                return
             settings = load_settings()
             immich_config = {
                 "enabled": True,
@@ -2150,7 +2240,12 @@ class MainWindow(QMainWindow):
         self.set_controls_enabled(True)
         self.canvas.set_drawing_enabled(True)
         count = getattr(self, "_last_hit_count", 0)
-        self.log.append(f"Analysis complete. {count} video(s) flagged.")
+        total = self.progress.maximum()
+        self.log.append(f"Analysis complete. Processed {total} video(s). {count} flagged.")
+        if self.output_combo.currentIndex() == 1:
+            self.log.append(f"Immich album: {self.immich_album_name or 'selected album'}")
+        else:
+            self.log.append("Results written to the CSV you chose.")
         self.progress.setValue(self.progress.maximum())
 
 def _excepthook(exc_type, exc_value, exc_tb):
