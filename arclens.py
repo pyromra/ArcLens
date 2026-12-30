@@ -816,7 +816,7 @@ class MainWindow(QMainWindow):
         self.camera_list = QListWidget()
         self.camera_list.setMaximumHeight(120)
         self.camera_list.itemChanged.connect(self.update_run_button_state)
-        self.camera_list.itemChanged.connect(self._on_camera_selection_changed)
+        self.camera_list.currentItemChanged.connect(self._on_camera_selection_changed)
         right_col.addWidget(self.camera_list)
 
         # Output mode
@@ -1373,22 +1373,28 @@ class MainWindow(QMainWindow):
         self.log.append(f"Loaded reference{src}{cam_note}: {Path(path).name if path else 'cached'}")
 
     def _current_camera_name(self) -> str | None:
-        """Return the first checked camera name, or None."""
+        """Return the currently highlighted camera in the list, or None."""
+        item = self.camera_list.currentItem()
+        if item:
+            return item.text()
+        # Fall back to first checked if nothing is highlighted
         for i in range(self.camera_list.count()):
-            item = self.camera_list.item(i)
-            if item.checkState() == Qt.CheckState.Checked:
-                return item.text()
+            it = self.camera_list.item(i)
+            if it.checkState() == Qt.CheckState.Checked:
+                return it.text()
         return None
 
-    def _on_camera_selection_changed(self):
-        """When a camera is checked, load its cached frame if available."""
-        camera = self._current_camera_name()
+    def _on_camera_selection_changed(self, current=None, previous=None):
+        """When a camera is highlighted, load its cached frame if available."""
+        camera = current.text() if current else self._current_camera_name()
         if not camera:
             return
         frame = self._get_cached_frame(camera)
         if frame is not None:
             self._apply_reference_frame(None, frame, from_cache=True, camera=camera)
             self.log.append(f"Auto-loaded cached frame for {camera}")
+        else:
+            self.log.append(f"No cached frame for {camera} — select a reference video")
 
     def get_selected_cameras(self):
         selected = []
