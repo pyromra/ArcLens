@@ -474,6 +474,31 @@ class ZoneCanvas(QLabel):
                             return zones, zi, i + 1, (nx, ny)
         return None
 
+    def _point_in_poly(self, pos, points):
+        """Ray-cast test in widget coordinates."""
+        if len(points) < 3:
+            return False
+        wpts = [self._norm_to_widget(nx, ny) for nx, ny in points]
+        x, y = pos.x(), pos.y()
+        inside = False
+        n = len(wpts)
+        j = n - 1
+        for i in range(n):
+            xi, yi = wpts[i]
+            xj, yj = wpts[j]
+            if ((yi > y) != (yj > y)) and (x < (xj - xi) * (y - yi) / (yj - yi + 1e-9) + xi):
+                inside = not inside
+            j = i
+        return inside
+
+    def _hit_shape(self, pos):
+        """Return (zone_list, zone_idx) if click is inside a polygon."""
+        for zones in (self.inclusion_zones, self.exclusion_zones):
+            for zi, z in enumerate(zones):
+                if self._point_in_poly(pos, z.get("points", [])):
+                    return zones, zi
+        return None
+
     def mousePressEvent(self, event):
         if not getattr(self, "_drawing_enabled", True):
             return
@@ -500,6 +525,17 @@ class ZoneCanvas(QLabel):
             self._selected = (zones, zi)
             self.update()
             return
+
+        # Drag whole shape if clicking inside it
+        shape = self._hit_shape(event.pos())
+        if shape and event.button() == Qt.MouseButton.LeftButton:
+            zones, zi = shape
+            nx, ny = self.widget_to_normalized(event.pos().x(), event.pos().y())
+            if nx is not None:
+                self._push_undo()
+                self._drag_shape = (zones, zi, (nx, ny))
+                self._selected = (zones, zi)
+                return
 
         if event.button() == Qt.MouseButton.LeftButton:
             self.current_mode = "include"
@@ -536,6 +572,15 @@ class ZoneCanvas(QLabel):
             nx, ny = self.widget_to_normalized(event.pos().x(), event.pos().y())
             if nx is not None:
                 zones[zi]["points"][pi] = (nx, ny)
+                self.update()
+            return
+        if self._drag_shape:
+            zones, zi, (sx, sy) = self._drag_shape
+            nx, ny = self.widget_to_normalized(event.pos().x(), event.pos().y())
+            if nx is not None:
+                dx, dy = nx - sx, ny - sy
+                zones[zi]["points"] = [(px + dx, py + dy) for px, py in zones[zi]["points"]]
+                self._drag_shape = (zones, zi, (nx, ny))
                 self.update()
             return
         if self.drawing and self.start_point:
@@ -1230,7 +1275,7 @@ class MainWindow(QMainWindow):
         ref_layout.addWidget(self.accept_zones_btn)
         self.canvas_group.content_layout.addLayout(ref_layout)
 
-        zone_help = QLabel("Left-drag = inclusion, Right-drag = exclusion  |  Drag corners to edit  |  Click edge to add point  |  Ctrl+Z = undo")
+        zone_help = QLabel("Left-drag = inclusion, Right-drag = exclusion  |  Drag inside to move  |  Drag corners to edit  |  Click edge to add point  |  Ctrl+Z = undo")
         zone_help.setStyleSheet("color: #aaa; font-size: 11px;")
         self.canvas_group.content_layout.addWidget(zone_help)
         layout.addWidget(self.canvas_group)
