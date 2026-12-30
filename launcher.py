@@ -275,8 +275,19 @@ class LauncherWindow(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 20, 20, 20)
 
-        # Branch selector
-        from PyQt6.QtWidgets import QComboBox, QHBoxLayout
+        # Title and instructions (top / red area)
+        title = QLabel("ArcLens")
+        title.setFont(QFont("Sans Serif", 16, QFont.Weight.Bold))
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(title)
+
+        self.status_label = QLabel("Choose a branch, then click Launch")
+        self.status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.status_label.setWordWrap(True)
+        layout.addWidget(self.status_label)
+
+        # Branch selector (blue line)
+        from PyQt6.QtWidgets import QComboBox, QHBoxLayout, QPushButton
         branch_row = QHBoxLayout()
         branch_row.addWidget(QLabel("Branch:"))
         self.branch_combo = QComboBox()
@@ -288,34 +299,26 @@ class LauncherWindow(QWidget):
         branch_row.addStretch()
         layout.addLayout(branch_row)
 
-        title = QLabel("ArcLens")
-        title.setFont(QFont("Sans Serif", 16, QFont.Weight.Bold))
-        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(title)
+        # Launch button (green)
+        self.launch_btn = QPushButton("Check for Updates && Launch")
+        self.launch_btn.clicked.connect(self.start_update)
+        layout.addWidget(self.launch_btn)
 
-        self.status_label = QLabel("Starting...")
-        self.status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.status_label.setWordWrap(True)
-        layout.addWidget(self.status_label)
-
+        # Progress and log — hidden until launch
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
+        self.progress.hide()
         layout.addWidget(self.progress)
 
         self.log = QTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumHeight(110)
         self.log.setFont(QFont("Monospace", 9))
+        self.log.hide()
         layout.addWidget(self.log)
 
-        from PyQt6.QtWidgets import QPushButton
-        self.launch_btn = QPushButton("Check for Updates && Launch")
-        self.launch_btn.clicked.connect(self.start_update)
-        layout.addWidget(self.launch_btn)
-
         self.worker = None
-        self.status_label.setText("Choose a branch, then click Launch")
 
     def on_branch_changed(self, branch: str):
         set_selected_branch(branch)
@@ -324,6 +327,9 @@ class LauncherWindow(QWidget):
     def start_update(self):
         self.launch_btn.setEnabled(False)
         self.branch_combo.setEnabled(False)
+        self.progress.show()
+        self.log.show()
+        self.setFixedSize(500, 420)
         self.worker = UpdateWorker(get_selected_branch())
         self.worker.status.connect(self.on_status)
         self.worker.progress.connect(self.progress.setValue)
