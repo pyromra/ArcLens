@@ -258,7 +258,7 @@ class LauncherWindow(QWidget):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("ArcLens")
-        self.setFixedSize(500, 300)
+        self.setFixedSize(420, 180)
 
         # Set app icon
         icon_candidates = [
@@ -273,7 +273,8 @@ class LauncherWindow(QWidget):
         self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.WindowStaysOnTopHint)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 20, 20, 20)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(6)
 
         # Title and instructions (top / red area)
         title = QLabel("ArcLens")
@@ -329,7 +330,7 @@ class LauncherWindow(QWidget):
         self.branch_combo.setEnabled(False)
         self.progress.show()
         self.log.show()
-        self.setFixedSize(500, 420)
+        self.setFixedSize(420, 320)
         self.worker = UpdateWorker(get_selected_branch())
         self.worker.status.connect(self.on_status)
         self.worker.progress.connect(self.progress.setValue)
