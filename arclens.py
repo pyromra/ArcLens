@@ -753,6 +753,48 @@ class AnalysisWorker(QThread):
         cap.release()
         return hit
 
+class CollapsibleSection(QWidget):
+    """Header with a caret that expands/collapses its content."""
+    def __init__(self, title: str, parent=None, start_open=True):
+        super().__init__(parent)
+        self._open = start_open
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        self.header = QPushButton()
+        self.header.setCheckable(False)
+        self.header.setFlat(True)
+        self.header.setStyleSheet(
+            "QPushButton { text-align: left; padding: 6px 8px; font-weight: bold; "
+            "border: none; background: transparent; }"
+            "QPushButton:hover { background: rgba(255,255,255,0.06); }"
+        )
+        self.header.clicked.connect(self.toggle)
+        layout.addWidget(self.header)
+
+        self.content = QWidget()
+        self.content_layout = QVBoxLayout(self.content)
+        self.content_layout.setContentsMargins(8, 4, 8, 8)
+        layout.addWidget(self.content)
+
+        self.set_title(title)
+        self.content.setVisible(start_open)
+
+    def set_title(self, title: str):
+        caret = "▼" if self._open else "▶"
+        self.header.setText(f"{caret}  {title}")
+
+    def toggle(self):
+        self._open = not self._open
+        self.content.setVisible(self._open)
+        self.set_title(self.header.text().split("  ", 1)[-1])
+
+    def set_open(self, open_: bool):
+        if self._open != open_:
+            self.toggle()
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -1000,16 +1042,12 @@ class MainWindow(QMainWindow):
         self.color_group.setLayout(color_layout)
         layout.addWidget(self.color_group)
 
-        # Collapsible drawing zone
-        self.canvas_group = QGroupBox("Drawing Zone")
-        self.canvas_group.setCheckable(True)
-        self.canvas_group.setChecked(True)
-        canvas_layout = QVBoxLayout()
+        # Collapsible drawing zone (caret header)
+        self.canvas_group = CollapsibleSection("Drawing Zone", start_open=True)
         self.canvas = ZoneCanvas()
         self.canvas.zone_updated.connect(self.on_zones_updated)
         self.canvas.color_picked.connect(self.on_color_picked)
-        self.canvas.setMinimumHeight(280)
-        canvas_layout.addWidget(self.canvas)
+        self.canvas_group.content_layout.addWidget(self.canvas)
 
         ref_layout = QHBoxLayout()
         self.ref_btn = QPushButton("Select Reference Video")
@@ -1021,32 +1059,24 @@ class MainWindow(QMainWindow):
         self.accept_zones_btn = QPushButton("Accept Zones")
         self.accept_zones_btn.clicked.connect(self.accept_zones)
         ref_layout.addWidget(self.accept_zones_btn)
-        canvas_layout.addLayout(ref_layout)
+        self.canvas_group.content_layout.addLayout(ref_layout)
 
         zone_help = QLabel("Left-click/drag = green inclusion zone   |   Right-click/drag = red exclusion zone")
         zone_help.setStyleSheet("color: #aaa; font-size: 11px;")
-        canvas_layout.addWidget(zone_help)
-        self.canvas_group.setLayout(canvas_layout)
+        self.canvas_group.content_layout.addWidget(zone_help)
         layout.addWidget(self.canvas_group)
 
-        # Collapsible extracted faces / cars
-        gallery_group = QGroupBox("Extracted Faces / Cars (select to search for)")
-        gallery_group.setCheckable(True)
-        gallery_group.setChecked(False)  # start collapsed
-        gallery_layout = QVBoxLayout()
+        # Collapsible extracted faces / cars (caret header)
+        self.gallery_group = CollapsibleSection("Extracted Faces / Cars (select to search for)", start_open=False)
         self.gallery = QListWidget()
         self.gallery.setViewMode(QListWidget.ViewMode.IconMode)
         self.gallery.setIconSize(self.gallery.sizeHint())
         self.gallery.setSelectionMode(QListWidget.SelectionMode.MultiSelection)
-        self.gallery.setMinimumHeight(100)
-        self.gallery.setMaximumHeight(220)
-        gallery_layout.addWidget(self.gallery)
+        self.gallery_group.content_layout.addWidget(self.gallery)
         self.extract_btn = QPushButton("Extract from Reference")
         self.extract_btn.clicked.connect(self.extract_references)
-        gallery_layout.addWidget(self.extract_btn)
-        gallery_group.setLayout(gallery_layout)
-        layout.addWidget(gallery_group)
-        self.gallery_group = gallery_group
+        self.gallery_group.content_layout.addWidget(self.extract_btn)
+        layout.addWidget(self.gallery_group)
 
         run_layout = QHBoxLayout()
         self.run_btn = QPushButton("Start Analysis")
@@ -1366,6 +1396,8 @@ class MainWindow(QMainWindow):
         self.motion_group.setVisible(mode == 0)
         self.color_group.setVisible(mode in (1, 3))
         self.gallery_group.setVisible(mode in (2, 3))
+        if mode in (2, 3) and not self.gallery_group._open:
+            pass  # stay collapsed until user opens or extract runs
         # Collapse unused space so the window shrinks cleanly
         for w in (self.motion_group, self.color_group, self.gallery_group):
             w.setSizePolicy(
@@ -1687,7 +1719,7 @@ class MainWindow(QMainWindow):
                 self.gallery.addItem(item)
         self.log.append(f"Extracted {self.gallery.count()} items")
         if self.gallery.count() > 0:
-            self.gallery_group.setChecked(True)
+            self.gallery_group.set_open(True)
 
     def on_run_or_abort(self):
         if self._analyzing:
