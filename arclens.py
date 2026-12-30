@@ -29,7 +29,7 @@ from PyQt6.QtCore import Qt, QDate, QThread, pyqtSignal, QPoint, QTimer
 from PyQt6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QIcon, QBrush
 
 # ====================== CONFIG ======================
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 DEFAULT_ROOT = Path("/mnt/cameras")
 ZONES_FILE = Path("motion_zones.json")
 SETTINGS_FILE = Path("arclens_settings.json")
@@ -450,7 +450,7 @@ class ZoneCanvas(QLabel):
                         return zones, zi, pi
         return None
 
-    def _hit_edge(self, pos, threshold=4):
+    def _hit_edge(self, pos, threshold=10):
         """Return (zone_list, zone_idx, insert_index, norm_point) if near an edge."""
         pix = self.pixmap()
         if pix is None:
@@ -554,8 +554,8 @@ class ZoneCanvas(QLabel):
             return
 
         edge = self._hit_edge(event.pos())
-        # Shift+click on an edge adds a point (avoids accidental inserts)
-        if edge and event.button() == Qt.MouseButton.LeftButton and (event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
+        # Click on an edge adds a point (and starts dragging it)
+        if edge and event.button() == Qt.MouseButton.LeftButton:
             zones, zi, insert_at, npt = edge
             self._push_undo()
             zones[zi]["points"].insert(insert_at, npt)
@@ -1325,7 +1325,7 @@ class MainWindow(QMainWindow):
         ref_layout.addWidget(self.accept_zones_btn)
         self.canvas_group.content_layout.addLayout(ref_layout)
 
-        zone_help = QLabel("Left-drag = inclusion  |  Right-drag = exclusion  |  Drag inside to move  |  Drag corners  |  Shift+click edge to add point  |  Right-click shape for menu  |  Ctrl+Z undo")
+        zone_help = QLabel("Left-drag = inclusion  |  Right-drag = exclusion  |  Drag inside to move  |  Drag corners  |  Click edge to add point  |  Right-click shape for menu  |  Ctrl+Z undo")
         zone_help.setStyleSheet("color: #aaa; font-size: 11px;")
         self.canvas_group.content_layout.addWidget(zone_help)
         layout.addWidget(self.canvas_group)
