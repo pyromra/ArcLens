@@ -953,6 +953,7 @@ class MainWindow(QMainWindow):
 
         # Motion sensitivity (only visible for Motion in Zone)
         self.motion_group = QGroupBox("Motion Sensitivity")
+        motion_outer = QVBoxLayout()
         motion_layout = QHBoxLayout()
         motion_layout.addWidget(QLabel("Low"))
         self.motion_slider = QSlider(Qt.Orientation.Horizontal)
@@ -965,7 +966,19 @@ class MainWindow(QMainWindow):
         self.motion_value = QLabel("5")
         self.motion_slider.valueChanged.connect(lambda v: self.motion_value.setText(str(v)))
         motion_layout.addWidget(self.motion_value)
-        self.motion_group.setLayout(motion_layout)
+        motion_outer.addLayout(motion_layout)
+        # Default marker under the slider (5 is the middle of 1-10)
+        marker_row = QHBoxLayout()
+        marker_row.addSpacing(28)  # offset for "Low" label
+        marker_row.addStretch(4)
+        default_mark = QLabel("▼ default")
+        default_mark.setStyleSheet("color: #888; font-size: 10px;")
+        default_mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        marker_row.addWidget(default_mark)
+        marker_row.addStretch(5)
+        marker_row.addSpacing(40)  # offset for High + value
+        motion_outer.addLayout(marker_row)
+        self.motion_group.setLayout(motion_outer)
         self.motion_group.setVisible(True)  # default mode is Motion
         right_of_left.addWidget(self.motion_group)
 
