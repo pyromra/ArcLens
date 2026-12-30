@@ -536,9 +536,16 @@ class AnalysisWorker(QThread):
 
         for i, video_path in enumerate(self.videos):
             if not self._running:
+                self.log.emit("Analysis aborted by user.")
                 break
             self.progress.emit(i + 1, total)
-            hit = self.analyze_video(video_path, model)
+            if i % 50 == 0 or i == total - 1:
+                self.log.emit(f"Processing {i+1}/{total}: {Path(video_path).name}")
+            try:
+                hit = self.analyze_video(video_path, model)
+            except Exception as e:
+                self.log.emit(f"Error on {Path(video_path).name}: {e}")
+                hit = False
             if hit:
                 results.append({"video": str(video_path), "hit": True, "mode": self.mode})
                 self.result_written.emit(str(video_path))
@@ -612,16 +619,15 @@ class AnalysisWorker(QThread):
 
             masked = cv2.bitwise_and(frame, frame, mask=roi_mask)
 
-            if self.mode == 0:
-                if self.color is not None:
-                    lower = np.array([max(0, c - self.variance) for c in self.color])
-                    upper = np.array([min(255, c + self.variance) for c in self.color])
-                    color_mask = cv2.inRange(masked, lower, upper)
-                    if np.count_nonzero(color_mask) > 500:
-                        hit = True
-                        break
+            if self.mode == 1 and self.color is not None:  # Color
+                lower = np.array([max(0, c - self.variance) for c in self.color])
+                upper = np.array([min(255, c + self.variance) for c in self.color])
+                color_mask = cv2.inRange(masked, lower, upper)
+                if np.count_nonzero(color_mask) > 500:
+                    hit = True
+                    break
 
-            elif self.mode == 1:
+            elif self.mode == 0:  # Motion in Zone
                 gray = cv2.cvtColor(masked, cv2.COLOR_BGR2GRAY)
                 gray = cv2.GaussianBlur(gray, (21, 21), 0)
                 if prev_gray is not None and prev_gray.shape == gray.shape:
