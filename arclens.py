@@ -530,12 +530,15 @@ class ZoneCanvas(QLabel):
         end = event.pos()
         nx1, ny1 = self.widget_to_normalized(self.start_point.x(), self.start_point.y())
         nx2, ny2 = self.widget_to_normalized(end.x(), end.y())
-        if nx1 is not None and nx2 is not None:
+        if nx1 is not None and nx2 is not None and abs(nx2 - nx1) > 0.005 and abs(ny2 - ny1) > 0.005:
+            self._push_undo()
             zone = {
-                "x1": min(nx1, nx2),
-                "y1": min(ny1, ny2),
-                "x2": max(nx1, nx2),
-                "y2": max(ny1, ny2),
+                "points": [
+                    (min(nx1, nx2), min(ny1, ny2)),
+                    (max(nx1, nx2), min(ny1, ny2)),
+                    (max(nx1, nx2), max(ny1, ny2)),
+                    (min(nx1, nx2), max(ny1, ny2)),
+                ]
             }
             if self.current_mode == "include":
                 self.inclusion_zones.append(zone)
