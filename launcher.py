@@ -290,6 +290,7 @@ class LauncherWindow(QWidget):
         # Branch selector (blue line)
         from PyQt6.QtWidgets import QComboBox, QHBoxLayout, QPushButton
         branch_row = QHBoxLayout()
+        branch_row.addStretch()
         branch_row.addWidget(QLabel("Branch:"))
         self.branch_combo = QComboBox()
         self.branch_combo.addItems(["dev", "main"])
