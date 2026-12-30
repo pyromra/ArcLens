@@ -602,6 +602,7 @@ class AnalysisWorker(QThread):
         frame_count = 0
         prev_gray = None
         hit = False
+        self._motion_streak = 0
 
         roi_mask = self._build_roi_mask(frame_w, frame_h)
         has_any_search_area = np.count_nonzero(roi_mask) > 0
@@ -632,11 +633,24 @@ class AnalysisWorker(QThread):
                 gray = cv2.GaussianBlur(gray, (21, 21), 0)
                 if prev_gray is not None and prev_gray.shape == gray.shape:
                     diff = cv2.absdiff(prev_gray, gray)
-                    _, thresh = cv2.threshold(diff, 25, 255, cv2.THRESH_BINARY)
+                    # Higher threshold to ignore compression noise / lighting flicker
+                    _, thresh = cv2.threshold(diff, 40, 255, cv2.THRESH_BINARY)
                     thresh = cv2.bitwise_and(thresh, thresh, mask=roi_mask)
-                    if np.count_nonzero(thresh) > 1000:
-                        hit = True
-                        break
+                    # Remove small noise blobs
+                    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+                    thresh = cv2.morphologyEx(thresh, cv2.MORPH_OPEN, kernel)
+                    # Require a meaningful area (scales lightly with resolution)
+                    min_area = max(2500, int(frame_w * frame_h * 0.002))
+                    changed = np.count_nonzero(thresh)
+                    if changed > min_area:
+                        motion_streak = getattr(self, "_motion_streak", 0) + 1
+                        self._motion_streak = motion_streak
+                        # Require two consecutive sampled frames to confirm
+                        if motion_streak >= 2:
+                            hit = True
+                            break
+                    else:
+                        self._motion_streak = 0
                 prev_gray = gray
 
             elif self.mode in (2, 3):
