@@ -64,6 +64,58 @@ python arclens.py
 - YOLO model (`yolov8n.pt`) is downloaded automatically on first use of person/car modes.
 - The app keeps the GUI responsive by running scans and analysis in background threads.
 
+
+## Video File Naming Scheme
+
+ArcLens is camera-agnostic. It does not require UniFi (or any specific brand). It only needs the camera name and a date (and, for overlap filtering, a time range) to be present in the **filename** or a parent folder name.
+
+### Required for basic scanning and date filtering
+
+The filename or a parent folder must contain a date in one of these forms:
+
+- `MM-DD-YYYY` or `MM/DD/YYYY` (example: `12-07-2026`)
+- `YYYY-MM-DD` or `YYYY/MM/DD` (example: `2026-12-07`)
+
+The camera name is taken from the start of the filename, before the first date.  
+Example: `Front Door 12-7-2026, ....mp4` → camera is `Front Door`.
+
+### Required for skipping clips fully contained inside a longer clip
+
+To remove shorter videos that sit entirely inside a longer one of the same camera, the filename must include a start and end time in this UniFi-style pattern:
+
+```
+<Camera Name> <MM-DD-YYYY>, <H.MM.SSam/pm> <TZ> - <MM-DD-YYYY>, <H.MM.SSam/pm> <TZ>.mp4
+```
+
+Example:
+
+```
+Front Door 12-7-2026, 5.40.18pm EST - 12-7-2026, 5.41.00pm EST.mp4
+```
+
+Notes on this pattern:
+- Time uses dots (`.`) as separators and includes seconds.
+- `am`/`pm` is required.
+- A timezone abbreviation (e.g. `EST`) may appear; it is ignored.
+- The camera name is everything before the first date.
+- If a filename does not match this full pattern, the file is still analyzed; it is simply not eligible for the “contained clip” filter.
+
+### Folder layout
+
+Day folders are optional. If you use them, name them with a date in one of the formats above (example: `2026-12-07` or `12-07-2026`). ArcLens will skip day folders outside the selected date range.
+
+### Supported video extensions
+
+`.mp4`, `.mkv`, `.avi`, `.mov`, `.ts`, `.m4v`, `.wmv`
+
+### Making other camera systems work
+
+If your cameras use a different naming scheme, you can either:
+- Rename or symlink files to match the patterns above, or
+- Adjust the date and time-range parsers in `arclens.py` (`parse_date_from_string` and `parse_video_time_range`).
+
+The rest of the application (zones, detection modes, output) does not depend on the camera brand.
+
 ## License
 
 MIT
