@@ -970,7 +970,7 @@ class MainWindow(QMainWindow):
         marker_row = QHBoxLayout()
         marker_row.setContentsMargins(6, 0, 6, 0)  # match slider groove inset
         marker_row.addStretch(4)
-        default_mark = QLabel("▼")
+        default_mark = QLabel("▲")
         default_mark.setStyleSheet("color: #50C8C7; font-size: 10px;")
         default_mark.setToolTip("Default (5)")
         marker_row.addWidget(default_mark)
