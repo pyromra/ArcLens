@@ -661,7 +661,7 @@ class MainWindow(QMainWindow):
         self._frame_cache_dir.mkdir(parents=True, exist_ok=True)
         self._frame_cache = {}
         self._frame_cache_order = []
-        self._FRAME_CACHE_MAX = 5
+        self._FRAME_CACHE_MAX = 10
         self._restore_last_frame()
         self.setWindowTitle("ArcLens")
         self.resize(1280, 800)
@@ -816,6 +816,7 @@ class MainWindow(QMainWindow):
         self.camera_list = QListWidget()
         self.camera_list.setMaximumHeight(120)
         self.camera_list.itemChanged.connect(self.update_run_button_state)
+        self.camera_list.itemChanged.connect(self._on_camera_selection_changed)
         right_col.addWidget(self.camera_list)
 
         # Output mode
@@ -1216,73 +1217,66 @@ class MainWindow(QMainWindow):
         if path:
             self.root_input.setText(path)
 
-    def _cache_key(self, path: str) -> str:
-        """Safe filename key from a video path."""
+    def _cache_key(self, camera_name: str) -> str:
+        """Safe filename key from a camera name."""
         import hashlib
-        return hashlib.md5(path.encode()).hexdigest()[:16]
+        return hashlib.md5(camera_name.encode()).hexdigest()[:16]
 
-    def _get_cached_frame(self, path: str):
-        """Return a cached frame from memory or disk, or None."""
-        if path in self._frame_cache:
-            self._frame_cache_order.remove(path)
-            self._frame_cache_order.append(path)
-            return self._frame_cache[path]
-        # Try disk
-        key = self._cache_key(path)
+    def _get_cached_frame(self, camera_name: str):
+        """Return a cached frame for a camera from memory or disk, or None."""
+        if not camera_name:
+            return None
+        if camera_name in self._frame_cache:
+            self._frame_cache_order.remove(camera_name)
+            self._frame_cache_order.append(camera_name)
+            return self._frame_cache[camera_name]
+        key = self._cache_key(camera_name)
         img_path = self._frame_cache_dir / f"{key}.jpg"
-        meta_path = self._frame_cache_dir / f"{key}.txt"
-        if img_path.exists() and meta_path.exists():
+        if img_path.exists():
             try:
-                if meta_path.read_text().strip() == path:
-                    frame = cv2.imread(str(img_path))
-                    if frame is not None:
-                        self._cache_frame(path, frame, write_disk=False)
-                        return frame
+                frame = cv2.imread(str(img_path))
+                if frame is not None:
+                    self._cache_frame(camera_name, frame, write_disk=False)
+                    return frame
             except Exception:
                 pass
         return None
 
-    def _cache_frame(self, path: str, frame, write_disk=True):
-        """Store a frame in memory and (optionally) on disk. Keeps at most 5."""
-        if path in self._frame_cache:
-            self._frame_cache_order.remove(path)
+    def _cache_frame(self, camera_name: str, frame, write_disk=True):
+        """Store a frame for a camera in memory and (optionally) on disk."""
+        if not camera_name:
+            return
+        if camera_name in self._frame_cache:
+            self._frame_cache_order.remove(camera_name)
         elif len(self._frame_cache_order) >= self._FRAME_CACHE_MAX:
             oldest = self._frame_cache_order.pop(0)
             self._frame_cache.pop(oldest, None)
-            # Remove oldest from disk
             old_key = self._cache_key(oldest)
-            for ext in (".jpg", ".txt"):
-                p = self._frame_cache_dir / f"{old_key}{ext}"
-                p.unlink(missing_ok=True)
-        self._frame_cache[path] = frame.copy()
-        self._frame_cache_order.append(path)
+            p = self._frame_cache_dir / f"{old_key}.jpg"
+            p.unlink(missing_ok=True)
+        self._frame_cache[camera_name] = frame.copy()
+        self._frame_cache_order.append(camera_name)
 
         if write_disk:
-            key = self._cache_key(path)
+            key = self._cache_key(camera_name)
             img_path = self._frame_cache_dir / f"{key}.jpg"
-            meta_path = self._frame_cache_dir / f"{key}.txt"
-            # Compress reasonably so files stay small
             cv2.imwrite(str(img_path), frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
-            meta_path.write_text(path)
-            # Record this as the last-used frame
-            (self._frame_cache_dir / "last.txt").write_text(path)
+            (self._frame_cache_dir / "last_camera.txt").write_text(camera_name)
 
     def _restore_last_frame(self):
-        """On startup, restore the most recent reference frame if it still exists."""
-        last_file = self._frame_cache_dir / "last.txt"
+        """On startup, restore the most recent camera frame if available."""
+        last_file = self._frame_cache_dir / "last_camera.txt"
         if not last_file.exists():
             return
         try:
-            last_path = last_file.read_text().strip()
-            if not last_path or not Path(last_path).exists():
+            camera_name = last_file.read_text().strip()
+            if not camera_name:
                 return
-            frame = self._get_cached_frame(last_path)
+            frame = self._get_cached_frame(camera_name)
             if frame is not None:
-                self.reference_path = Path(last_path)
                 self.current_frame = frame
-                # Canvas may not be built yet; store and apply after UI is ready
                 self._pending_restore_frame = frame
-                self._pending_restore_path = last_path
+                self._pending_restore_camera = camera_name
         except Exception:
             pass
 
@@ -1292,7 +1286,8 @@ class MainWindow(QMainWindow):
             self.canvas.set_frame(self._pending_restore_frame)
             self.dropper_btn.setEnabled(True)
             self.sample_btn.setEnabled(True)
-            self.log.append(f"Restored last reference frame: {Path(self._pending_restore_path).name}")
+            cam = getattr(self, "_pending_restore_camera", "unknown")
+            self.log.append(f"Restored cached frame for camera: {cam}")
             self._pending_restore_frame = None
 
     def select_reference(self):
@@ -1311,9 +1306,10 @@ class MainWindow(QMainWindow):
         QApplication.processEvents()
 
         # Try cache first (instant)
-        cached = self._get_cached_frame(path)
+        camera = self._current_camera_name()
+        cached = self._get_cached_frame(camera) if camera else None
         if cached is not None:
-            self._apply_reference_frame(path, cached, from_cache=True)
+            self._apply_reference_frame(path, cached, from_cache=True, camera=camera)
             return
 
         # Load in background so the UI does not freeze on slow/network files
@@ -1354,15 +1350,17 @@ class MainWindow(QMainWindow):
         self._frame_loader.start()
 
     def _on_frame_loaded(self, path, frame, ok):
+        camera = self._current_camera_name()
         if ok and frame is not None:
-            self._cache_frame(path, frame)
-            self._apply_reference_frame(path, frame, from_cache=False)
+            if camera:
+                self._cache_frame(camera, frame)
+            self._apply_reference_frame(path, frame, from_cache=False, camera=camera)
         else:
             self.status.setText("Ready")
             self.log.append(f"Could not read frame from: {path}")
 
-    def _apply_reference_frame(self, path, frame, from_cache=False):
-        self.reference_path = Path(path)
+    def _apply_reference_frame(self, path, frame, from_cache=False, camera=None):
+        self.reference_path = Path(path) if path else None
         self.current_frame = frame
         self.canvas.set_frame(frame)
         self.canvas.clear_zones()
@@ -1371,7 +1369,26 @@ class MainWindow(QMainWindow):
         self.sample_btn.setEnabled(True)
         self.status.setText("Ready")
         src = " (cached)" if from_cache else ""
-        self.log.append(f"Loaded reference{src}: {path}")
+        cam_note = f" for {camera}" if camera else ""
+        self.log.append(f"Loaded reference{src}{cam_note}: {Path(path).name if path else 'cached'}")
+
+    def _current_camera_name(self) -> str | None:
+        """Return the first checked camera name, or None."""
+        for i in range(self.camera_list.count()):
+            item = self.camera_list.item(i)
+            if item.checkState() == Qt.CheckState.Checked:
+                return item.text()
+        return None
+
+    def _on_camera_selection_changed(self):
+        """When a camera is checked, load its cached frame if available."""
+        camera = self._current_camera_name()
+        if not camera:
+            return
+        frame = self._get_cached_frame(camera)
+        if frame is not None:
+            self._apply_reference_frame(None, frame, from_cache=True, camera=camera)
+            self.log.append(f"Auto-loaded cached frame for {camera}")
 
     def get_selected_cameras(self):
         selected = []
