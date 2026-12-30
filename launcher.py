@@ -27,7 +27,8 @@ from PyQt6.QtGui import QFont, QIcon
 # ====================== CONFIG ======================
 GITHUB_OWNER = "pyromra"
 GITHUB_REPO = "ArcLens"
-GITHUB_BRANCH = "main"
+DEFAULT_BRANCH = "dev"
+BRANCH_FILE = None  # set after BASE_DIR is known
 MAIN_SCRIPT = "arclens.py"
 LAUNCHER_SCRIPT = "launcher.py"
 
@@ -42,6 +43,18 @@ LOCAL_SCRIPT = LOCAL_DIR / MAIN_SCRIPT
 LOCAL_ASSETS = LOCAL_DIR / "assets"
 LOCAL_SHA_DIR = LOCAL_DIR / ".shas"          # store per-file SHAs
 TOKEN_FILE = BASE_DIR / ".github_token"
+BRANCH_FILE = BASE_DIR / ".branch"
+
+def get_selected_branch() -> str:
+    if BRANCH_FILE and BRANCH_FILE.exists():
+        b = BRANCH_FILE.read_text().strip()
+        if b in ("main", "dev"):
+            return b
+    return DEFAULT_BRANCH
+
+def set_selected_branch(branch: str):
+    if BRANCH_FILE:
+        BRANCH_FILE.write_text(branch)
 
 CLONE_URL = f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}.git"
 API_BASE = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}"
@@ -77,6 +90,10 @@ class UpdateWorker(QThread):
     progress = pyqtSignal(int)
     finished = pyqtSignal(bool, str)
 
+    def __init__(self, branch: str = "dev"):
+        super().__init__()
+        self.branch = branch
+
     def run(self):
         try:
             LOCAL_DIR.mkdir(parents=True, exist_ok=True)
@@ -110,7 +127,7 @@ class UpdateWorker(QThread):
             self.status.emit("Cloning repository...")
             self.progress.emit(40)
             subprocess.run(
-                ["git", "clone", "--depth", "1", "--branch", GITHUB_BRANCH, CLONE_URL, str(LOCAL_DIR)],
+                ["git", "clone", "--depth", "1", "--branch", self.branch, CLONE_URL, str(LOCAL_DIR)],
                 check=True, capture_output=True, text=True
             )
             self.progress.emit(80)
@@ -119,7 +136,7 @@ class UpdateWorker(QThread):
             self.status.emit("Pulling latest changes...")
             self.progress.emit(40)
             result = subprocess.run(
-                ["git", "-C", str(LOCAL_DIR), "pull", "origin", GITHUB_BRANCH],
+                ["git", "-C", str(LOCAL_DIR), "pull", "origin", self.branch],
                 capture_output=True, text=True
             )
             if result.returncode != 0:
@@ -192,7 +209,7 @@ class UpdateWorker(QThread):
 
     def _list_dir(self, path: str, headers: dict):
         """Return list of (name, sha, download_url) for files in a directory."""
-        url = f"{API_BASE}/contents/{path}?ref={GITHUB_BRANCH}"
+        url = f"{API_BASE}/contents/{path}?ref={self.branch}"
         req = Request(url, headers=headers)
         with urlopen(req, timeout=15) as resp:
             data = json.loads(resp.read().decode())
@@ -208,7 +225,7 @@ class UpdateWorker(QThread):
         local_sha = sha_file.read_text().strip() if sha_file.exists() else None
 
         # Get remote SHA (and content if small enough)
-        url = f"{API_BASE}/contents/{remote_path}?ref={GITHUB_BRANCH}"
+        url = f"{API_BASE}/contents/{remote_path}?ref={self.branch}"
         req = Request(url, headers=headers)
         with urlopen(req, timeout=20) as resp:
             info = json.loads(resp.read().decode())
@@ -258,6 +275,19 @@ class LauncherWindow(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 20, 20, 20)
 
+        # Branch selector
+        from PyQt6.QtWidgets import QComboBox, QHBoxLayout
+        branch_row = QHBoxLayout()
+        branch_row.addWidget(QLabel("Branch:"))
+        self.branch_combo = QComboBox()
+        self.branch_combo.addItems(["dev", "main"])
+        current = get_selected_branch()
+        self.branch_combo.setCurrentText(current)
+        self.branch_combo.currentTextChanged.connect(self.on_branch_changed)
+        branch_row.addWidget(self.branch_combo)
+        branch_row.addStretch()
+        layout.addLayout(branch_row)
+
         title = QLabel("ArcLens")
         title.setFont(QFont("Sans Serif", 16, QFont.Weight.Bold))
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -279,11 +309,15 @@ class LauncherWindow(QWidget):
         self.log.setFont(QFont("Monospace", 9))
         layout.addWidget(self.log)
 
-        self.worker = UpdateWorker()
+        self.worker = UpdateWorker(get_selected_branch())
         self.worker.status.connect(self.on_status)
         self.worker.progress.connect(self.progress.setValue)
         self.worker.finished.connect(self.on_finished)
         self.worker.start()
+
+    def on_branch_changed(self, branch: str):
+        set_selected_branch(branch)
+        self.status_label.setText(f"Branch set to {branch} — restart launcher to apply")
 
     def on_status(self, text: str):
         self.status_label.setText(text)
