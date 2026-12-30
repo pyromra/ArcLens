@@ -447,7 +447,7 @@ class ZoneCanvas(QLabel):
                         return zones, zi, pi
         return None
 
-    def _hit_edge(self, pos, threshold=6):
+    def _hit_edge(self, pos, threshold=4):
         """Return (zone_list, zone_idx, insert_index, norm_point) if near an edge."""
         pix = self.pixmap()
         if pix is None:
@@ -589,6 +589,13 @@ class ZoneCanvas(QLabel):
 
     def mouseReleaseEvent(self, event):
         if not getattr(self, "_drawing_enabled", True):
+            return
+        # Always clear drag state first so the next click starts clean
+        if self._drag_point or self._drag_shape:
+            self._drag_point = None
+            self._drag_shape = None
+            self.zone_updated.emit(self.inclusion_zones + self.exclusion_zones)
+            self.update()
             return
         if not self.drawing or not self.start_point or self.current_mode is None:
             return
