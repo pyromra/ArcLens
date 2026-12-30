@@ -712,8 +712,9 @@ class AnalysisWorker(QThread):
                     # Remove small noise blobs
                     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
                     thresh = cv2.morphologyEx(thresh, cv2.MORPH_OPEN, kernel)
-                    # Require a meaningful area (scales with resolution and sensitivity)
-                    min_area = max(800, int(frame_w * frame_h * max(0.0008, area_factor)))
+                    # Require a meaningful area relative to the search zone, not the full frame
+                    zone_pixels = max(1, np.count_nonzero(roi_mask))
+                    min_area = max(500, int(zone_pixels * max(0.01, area_factor * 2)))
                     changed = np.count_nonzero(thresh)
                     if changed > min_area:
                         motion_streak = getattr(self, "_motion_streak", 0) + 1
@@ -1867,7 +1868,20 @@ class MainWindow(QMainWindow):
             return
 
         mode = self.mode_group.checkedId()
+        # If the user drew zones but forgot to Accept, use the current canvas zones
+        if not self.zones.get("inclusion") and not self.zones.get("exclusion"):
+            current = self.canvas.get_all_zones()
+            if current.get("inclusion") or current.get("exclusion"):
+                self.zones = current
+                self.log.append("Using current canvas zones (Accept was not clicked)")
         zones = self.zones
+        # Log zone bounds so false positives can be diagnosed
+        for z in zones.get("inclusion", []):
+            self.log.append(
+                f"Inclusion zone: x {z['x1']:.2f}-{z['x2']:.2f}, y {z['y1']:.2f}-{z['y2']:.2f}"
+            )
+        if mode == 0 and not zones.get("inclusion"):
+            self.log.append("Warning: no inclusion zone — motion will be searched on the full frame")
         self.progress.setMaximum(len(videos))
         self.progress.setValue(0)
         self.run_btn.setText("Abort")
