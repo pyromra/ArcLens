@@ -309,15 +309,26 @@ class LauncherWindow(QWidget):
         self.log.setFont(QFont("Monospace", 9))
         layout.addWidget(self.log)
 
+        from PyQt6.QtWidgets import QPushButton
+        self.launch_btn = QPushButton("Check for Updates && Launch")
+        self.launch_btn.clicked.connect(self.start_update)
+        layout.addWidget(self.launch_btn)
+
+        self.worker = None
+        self.status_label.setText("Choose a branch, then click Launch")
+
+    def on_branch_changed(self, branch: str):
+        set_selected_branch(branch)
+        self.status_label.setText(f"Branch set to {branch}")
+
+    def start_update(self):
+        self.launch_btn.setEnabled(False)
+        self.branch_combo.setEnabled(False)
         self.worker = UpdateWorker(get_selected_branch())
         self.worker.status.connect(self.on_status)
         self.worker.progress.connect(self.progress.setValue)
         self.worker.finished.connect(self.on_finished)
         self.worker.start()
-
-    def on_branch_changed(self, branch: str):
-        set_selected_branch(branch)
-        self.status_label.setText(f"Branch set to {branch} — restart launcher to apply")
 
     def on_status(self, text: str):
         self.status_label.setText(text)
