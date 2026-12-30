@@ -1000,12 +1000,17 @@ class MainWindow(QMainWindow):
         self.color_group.setLayout(color_layout)
         layout.addWidget(self.color_group)
 
+        # Collapsible drawing zone
+        self.canvas_group = QGroupBox("Drawing Zone")
+        self.canvas_group.setCheckable(True)
+        self.canvas_group.setChecked(True)
+        canvas_layout = QVBoxLayout()
         self.canvas = ZoneCanvas()
         self.canvas.zone_updated.connect(self.on_zones_updated)
         self.canvas.color_picked.connect(self.on_color_picked)
-        layout.addWidget(self.canvas)
+        self.canvas.setMinimumHeight(280)
+        canvas_layout.addWidget(self.canvas)
 
-        # Zone controls below the canvas
         ref_layout = QHBoxLayout()
         self.ref_btn = QPushButton("Select Reference Video")
         self.ref_btn.clicked.connect(self.select_reference)
@@ -1016,18 +1021,25 @@ class MainWindow(QMainWindow):
         self.accept_zones_btn = QPushButton("Accept Zones")
         self.accept_zones_btn.clicked.connect(self.accept_zones)
         ref_layout.addWidget(self.accept_zones_btn)
-        layout.addLayout(ref_layout)
+        canvas_layout.addLayout(ref_layout)
 
         zone_help = QLabel("Left-click/drag = green inclusion zone   |   Right-click/drag = red exclusion zone")
         zone_help.setStyleSheet("color: #aaa; font-size: 11px;")
-        layout.addWidget(zone_help)
+        canvas_layout.addWidget(zone_help)
+        self.canvas_group.setLayout(canvas_layout)
+        layout.addWidget(self.canvas_group)
 
+        # Collapsible extracted faces / cars
         gallery_group = QGroupBox("Extracted Faces / Cars (select to search for)")
+        gallery_group.setCheckable(True)
+        gallery_group.setChecked(False)  # start collapsed
         gallery_layout = QVBoxLayout()
         self.gallery = QListWidget()
         self.gallery.setViewMode(QListWidget.ViewMode.IconMode)
         self.gallery.setIconSize(self.gallery.sizeHint())
         self.gallery.setSelectionMode(QListWidget.SelectionMode.MultiSelection)
+        self.gallery.setMinimumHeight(100)
+        self.gallery.setMaximumHeight(220)
         gallery_layout.addWidget(self.gallery)
         self.extract_btn = QPushButton("Extract from Reference")
         self.extract_btn.clicked.connect(self.extract_references)
@@ -1674,6 +1686,8 @@ class MainWindow(QMainWindow):
                 item.setData(Qt.ItemDataRole.UserRole, crop)
                 self.gallery.addItem(item)
         self.log.append(f"Extracted {self.gallery.count()} items")
+        if self.gallery.count() > 0:
+            self.gallery_group.setChecked(True)
 
     def on_run_or_abort(self):
         if self._analyzing:
