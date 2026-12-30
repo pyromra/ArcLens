@@ -339,6 +339,7 @@ class ZoneCanvas(QLabel):
         self.offset_x = 0
         self.offset_y = 0
         self._undo_stack = []
+        self._redo_stack = []
         self._drag_point = None  # (zone_list, zone_idx, point_idx)
         self._drag_shape = None  # (zone_list, zone_idx, start_norm)
         self._selected = None    # (zone_list, zone_idx)
@@ -394,11 +395,31 @@ class ZoneCanvas(QLabel):
         }))
         if len(self._undo_stack) > 50:
             self._undo_stack.pop(0)
+        self._redo_stack.clear()
 
     def undo(self):
         if not self._undo_stack:
             return
+        import copy
+        self._redo_stack.append(copy.deepcopy({
+            "inclusion": self.inclusion_zones,
+            "exclusion": self.exclusion_zones,
+        }))
         state = self._undo_stack.pop()
+        self.inclusion_zones = state["inclusion"]
+        self.exclusion_zones = state["exclusion"]
+        self.zone_updated.emit(self.inclusion_zones + self.exclusion_zones)
+        self.update()
+
+    def redo(self):
+        if not self._redo_stack:
+            return
+        import copy
+        self._undo_stack.append(copy.deepcopy({
+            "inclusion": self.inclusion_zones,
+            "exclusion": self.exclusion_zones,
+        }))
+        state = self._redo_stack.pop()
         self.inclusion_zones = state["inclusion"]
         self.exclusion_zones = state["exclusion"]
         self.zone_updated.emit(self.inclusion_zones + self.exclusion_zones)
@@ -1197,8 +1218,13 @@ class MainWindow(QMainWindow):
         self.clear_zones_btn.clicked.connect(self.clear_current_zones)
         ref_layout.addWidget(self.clear_zones_btn)
         self.undo_btn = QPushButton("Undo")
+        self.undo_btn.setMaximumWidth(70)
         self.undo_btn.clicked.connect(lambda: self.canvas.undo())
         ref_layout.addWidget(self.undo_btn)
+        self.redo_btn = QPushButton("Redo")
+        self.redo_btn.setMaximumWidth(70)
+        self.redo_btn.clicked.connect(lambda: self.canvas.redo())
+        ref_layout.addWidget(self.redo_btn)
         self.accept_zones_btn = QPushButton("Accept Zones")
         self.accept_zones_btn.clicked.connect(self.accept_zones)
         ref_layout.addWidget(self.accept_zones_btn)
@@ -1269,6 +1295,10 @@ class MainWindow(QMainWindow):
         from PyQt6.QtGui import QShortcut, QKeySequence
         self._undo_shortcut = QShortcut(QKeySequence("Ctrl+Z"), self)
         self._undo_shortcut.activated.connect(self.canvas.undo)
+        self._redo_shortcut = QShortcut(QKeySequence("Ctrl+Y"), self)
+        self._redo_shortcut.activated.connect(self.canvas.redo)
+        self._redo_shortcut2 = QShortcut(QKeySequence("Ctrl+Shift+Z"), self)
+        self._redo_shortcut2.activated.connect(self.canvas.redo)
 
     def closest_color_name(self, bgr):
         b, g, r = [int(c) for c in bgr]
