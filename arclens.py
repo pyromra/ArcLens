@@ -829,6 +829,7 @@ class MainWindow(QMainWindow):
             self.setWindowIcon(QIcon(str(APP_ICON)))
 
         self.zones = {"inclusion": [], "exclusion": []}
+        self._camera_zones = {}  # camera name -> {"inclusion": [...], "exclusion": [...]}
         self.selected_faces = []
         self.selected_cars = []
         self.discovered_cameras = []
@@ -1088,7 +1089,7 @@ class MainWindow(QMainWindow):
         self.ref_btn.clicked.connect(self.select_reference)
         ref_layout.addWidget(self.ref_btn)
         self.clear_zones_btn = QPushButton("Clear Zones")
-        self.clear_zones_btn.clicked.connect(lambda: self.canvas.clear_zones())
+        self.clear_zones_btn.clicked.connect(self.clear_current_zones)
         ref_layout.addWidget(self.clear_zones_btn)
         self.accept_zones_btn = QPushButton("Accept Zones")
         self.accept_zones_btn.clicked.connect(self.accept_zones)
@@ -1589,15 +1590,21 @@ class MainWindow(QMainWindow):
         self.reference_path = Path(path) if path else None
         self.current_frame = frame
         self.canvas.set_frame(frame)
-        self.canvas.clear_zones()
-        self.zones = {"inclusion": [], "exclusion": []}
+        # Restore this camera's saved zones (or none)
+        saved = self._camera_zones.get(camera, {"inclusion": [], "exclusion": []}) if camera else {"inclusion": [], "exclusion": []}
+        self.canvas.inclusion_zones = [dict(z) for z in saved.get("inclusion", [])]
+        self.canvas.exclusion_zones = [dict(z) for z in saved.get("exclusion", [])]
+        self.zones = {"inclusion": list(self.canvas.inclusion_zones), "exclusion": list(self.canvas.exclusion_zones)}
+        self.canvas.update()
         self.dropper_btn.setEnabled(True)
         self.sample_btn.setEnabled(True)
         self.status.setText("Ready")
         self.show_spinner(False)
         src = " (cached)" if from_cache else ""
         cam_note = f" for {camera}" if camera else ""
-        self.log.append(f"Loaded reference{src}{cam_note}: {Path(path).name if path else 'cached'}")
+        n_inc = len(self.zones["inclusion"])
+        n_exc = len(self.zones["exclusion"])
+        self.log.append(f"Loaded reference{src}{cam_note}: {Path(path).name if path else 'cached'} ({n_inc} inclusion, {n_exc} exclusion)")
 
     def _current_camera_name(self) -> str | None:
         """Return the currently highlighted camera in the list, or None."""
@@ -1612,7 +1619,16 @@ class MainWindow(QMainWindow):
         return None
 
     def _on_camera_selection_changed(self, current=None, previous=None):
-        """When a camera is highlighted, load its cached frame if available."""
+        """When a camera is highlighted, save previous zones and load the new camera's frame/zones."""
+        # Save zones for the camera we are leaving
+        if previous is not None:
+            prev_name = previous.text()
+            current_z = self.canvas.get_all_zones()
+            if current_z.get("inclusion") or current_z.get("exclusion"):
+                self._camera_zones[prev_name] = {
+                    "inclusion": [dict(z) for z in current_z["inclusion"]],
+                    "exclusion": [dict(z) for z in current_z["exclusion"]],
+                }
         camera = current.text() if current else self._current_camera_name()
         if not camera:
             return
@@ -1713,12 +1729,29 @@ class MainWindow(QMainWindow):
         exc = len(self.canvas.exclusion_zones)
         self.log.append(f"Zones updated: {inc} inclusion, {exc} exclusion")
 
+    def clear_current_zones(self):
+        self.canvas.clear_zones()
+        self.zones = {"inclusion": [], "exclusion": []}
+        camera = self._current_camera_name()
+        if camera and camera in self._camera_zones:
+            del self._camera_zones[camera]
+            self.log.append(f"Cleared zones for {camera}")
+        else:
+            self.log.append("Zones cleared")
+
     def accept_zones(self):
         all_z = self.canvas.get_all_zones()
         if not all_z["inclusion"] and not all_z["exclusion"]:
             self.log.append("No zones drawn yet.")
             return
         self.zones = all_z
+        camera = self._current_camera_name()
+        if camera:
+            self._camera_zones[camera] = {
+                "inclusion": [dict(z) for z in all_z["inclusion"]],
+                "exclusion": [dict(z) for z in all_z["exclusion"]],
+            }
+            self.log.append(f"Saved zones for {camera}")
         self.log.append(f"Accepted zones — inclusion: {len(all_z['inclusion'])}, exclusion: {len(all_z['exclusion'])}")
         for i, z in enumerate(all_z["inclusion"]):
             self.log.append(f"  Inclusion {i+1}: {z}")
