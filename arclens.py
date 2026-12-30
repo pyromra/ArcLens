@@ -324,9 +324,10 @@ class ZoneCanvas(QLabel):
         self.setMinimumSize(960, 540)
         self.setStyleSheet("background: #222; border: 1px solid #555;")
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.image = None
         self.original_frame = None
-        self.inclusion_zones = []
+        self.inclusion_zones = []  # list of {"points": [(nx,ny), ...]}
         self.exclusion_zones = []
         self.drawing = False
         self.start_point = None
@@ -337,6 +338,10 @@ class ZoneCanvas(QLabel):
         self.scale_y = 1.0
         self.offset_x = 0
         self.offset_y = 0
+        self._undo_stack = []
+        self._drag_point = None  # (zone_list, zone_idx, point_idx)
+        self._drag_shape = None  # (zone_list, zone_idx, start_norm)
+        self._selected = None    # (zone_list, zone_idx)
 
     def set_frame(self, frame: np.ndarray):
         if frame is None:
@@ -381,6 +386,73 @@ class ZoneCanvas(QLabel):
     def set_drawing_enabled(self, enabled: bool):
         self._drawing_enabled = enabled
 
+    def _push_undo(self):
+        import copy
+        self._undo_stack.append(copy.deepcopy({
+            "inclusion": self.inclusion_zones,
+            "exclusion": self.exclusion_zones,
+        }))
+        if len(self._undo_stack) > 50:
+            self._undo_stack.pop(0)
+
+    def undo(self):
+        if not self._undo_stack:
+            return
+        state = self._undo_stack.pop()
+        self.inclusion_zones = state["inclusion"]
+        self.exclusion_zones = state["exclusion"]
+        self.zone_updated.emit(self.inclusion_zones + self.exclusion_zones)
+        self.update()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Z and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            self.undo()
+        else:
+            super().keyPressEvent(event)
+
+    def _norm_to_widget(self, nx, ny):
+        pix = self.pixmap()
+        if pix is None:
+            return 0, 0
+        return int(nx * pix.width()) + self.offset_x, int(ny * pix.height()) + self.offset_y
+
+    def _hit_point(self, pos, radius=8):
+        """Return (zone_list, zone_idx, point_idx) if near a corner."""
+        for zones in (self.inclusion_zones, self.exclusion_zones):
+            for zi, z in enumerate(zones):
+                for pi, (nx, ny) in enumerate(z.get("points", [])):
+                    wx, wy = self._norm_to_widget(nx, ny)
+                    if abs(pos.x() - wx) <= radius and abs(pos.y() - wy) <= radius:
+                        return zones, zi, pi
+        return None
+
+    def _hit_edge(self, pos, threshold=6):
+        """Return (zone_list, zone_idx, insert_index, norm_point) if near an edge."""
+        pix = self.pixmap()
+        if pix is None:
+            return None
+        for zones in (self.inclusion_zones, self.exclusion_zones):
+            for zi, z in enumerate(zones):
+                pts = z.get("points", [])
+                if len(pts) < 2:
+                    continue
+                for i in range(len(pts)):
+                    a = pts[i]
+                    b = pts[(i + 1) % len(pts)]
+                    ax, ay = self._norm_to_widget(*a)
+                    bx, by = self._norm_to_widget(*b)
+                    # Distance from point to segment
+                    dx, dy = bx - ax, by - ay
+                    if dx == 0 and dy == 0:
+                        continue
+                    t = max(0, min(1, ((pos.x() - ax) * dx + (pos.y() - ay) * dy) / (dx * dx + dy * dy)))
+                    px, py = ax + t * dx, ay + t * dy
+                    if abs(pos.x() - px) <= threshold and abs(pos.y() - py) <= threshold:
+                        nx, ny = self.widget_to_normalized(pos.x(), pos.y())
+                        if nx is not None:
+                            return zones, zi, i + 1, (nx, ny)
+        return None
+
     def mousePressEvent(self, event):
         if not getattr(self, "_drawing_enabled", True):
             return
@@ -388,6 +460,24 @@ class ZoneCanvas(QLabel):
             self._pick_color(event.pos())
             return
         if self.image is None:
+            return
+
+        # Editing existing shapes takes priority
+        hit = self._hit_point(event.pos())
+        if hit and event.button() == Qt.MouseButton.LeftButton:
+            self._push_undo()
+            self._drag_point = hit
+            self._selected = (hit[0], hit[1])
+            return
+
+        edge = self._hit_edge(event.pos())
+        if edge and event.button() == Qt.MouseButton.LeftButton:
+            zones, zi, insert_at, npt = edge
+            self._push_undo()
+            zones[zi]["points"].insert(insert_at, npt)
+            self._drag_point = (zones, zi, insert_at)
+            self._selected = (zones, zi)
+            self.update()
             return
 
         if event.button() == Qt.MouseButton.LeftButton:
@@ -419,6 +509,13 @@ class ZoneCanvas(QLabel):
 
     def mouseMoveEvent(self, event):
         if not getattr(self, "_drawing_enabled", True):
+            return
+        if self._drag_point:
+            zones, zi, pi = self._drag_point
+            nx, ny = self.widget_to_normalized(event.pos().x(), event.pos().y())
+            if nx is not None:
+                zones[zi]["points"][pi] = (nx, ny)
+                self.update()
             return
         if self.drawing and self.start_point:
             self.current_rect = (self.start_point, event.pos())
@@ -465,12 +562,19 @@ class ZoneCanvas(QLabel):
             painter.setPen(pen)
             brush = QBrush(fill_color)
             painter.setBrush(brush)
+            from PyQt6.QtGui import QPolygon
             for z in zones:
-                wx1 = int(z["x1"] * pix.width()) + self.offset_x
-                wy1 = int(z["y1"] * pix.height()) + self.offset_y
-                wx2 = int(z["x2"] * pix.width()) + self.offset_x
-                wy2 = int(z["y2"] * pix.height()) + self.offset_y
-                painter.drawRect(min(wx1, wx2), min(wy1, wy2), abs(wx2 - wx1), abs(wy2 - wy1))
+                pts = z.get("points", [])
+                if len(pts) < 3:
+                    continue
+                poly = QPolygon([QPoint(*self._norm_to_widget(nx, ny)) for nx, ny in pts])
+                painter.drawPolygon(poly)
+                # Corner handles
+                painter.setBrush(QBrush(pen_color))
+                for nx, ny in pts:
+                    wx, wy = self._norm_to_widget(nx, ny)
+                    painter.drawEllipse(QPoint(wx, wy), 4, 4)
+                painter.setBrush(brush)
             painter.setBrush(Qt.BrushStyle.NoBrush)
 
         green_fill = QColor(0, 255, 0, 64)
@@ -641,25 +745,23 @@ class AnalysisWorker(QThread):
     def _build_roi_mask(self, frame_w, frame_h):
         mask = np.zeros((frame_h, frame_w), dtype=np.uint8)
 
+        def fill_poly(zones, value):
+            for z in zones:
+                pts = z.get("points", [])
+                if len(pts) < 3:
+                    # Legacy rectangle support
+                    if "x1" in z:
+                        pts = [(z["x1"], z["y1"]), (z["x2"], z["y1"]), (z["x2"], z["y2"]), (z["x1"], z["y2"])]
+                    else:
+                        continue
+                arr = np.array([[int(nx * frame_w), int(ny * frame_h)] for nx, ny in pts], dtype=np.int32)
+                cv2.fillPoly(mask, [arr], value)
+
         if not self.inclusion_zones:
             mask[:] = 255
         else:
-            for z in self.inclusion_zones:
-                x1 = max(0, int(z["x1"] * frame_w))
-                y1 = max(0, int(z["y1"] * frame_h))
-                x2 = min(frame_w, int(z["x2"] * frame_w))
-                y2 = min(frame_h, int(z["y2"] * frame_h))
-                if x2 > x1 and y2 > y1:
-                    mask[y1:y2, x1:x2] = 255
-
-        for z in self.exclusion_zones:
-            x1 = max(0, int(z["x1"] * frame_w))
-            y1 = max(0, int(z["y1"] * frame_h))
-            x2 = min(frame_w, int(z["x2"] * frame_w))
-            y2 = min(frame_h, int(z["y2"] * frame_h))
-            if x2 > x1 and y2 > y1:
-                mask[y1:y2, x1:x2] = 0
-
+            fill_poly(self.inclusion_zones, 255)
+        fill_poly(self.exclusion_zones, 0)
         return mask
 
     def analyze_video(self, path, model):
@@ -1091,12 +1193,15 @@ class MainWindow(QMainWindow):
         self.clear_zones_btn = QPushButton("Clear Zones")
         self.clear_zones_btn.clicked.connect(self.clear_current_zones)
         ref_layout.addWidget(self.clear_zones_btn)
+        self.undo_btn = QPushButton("Undo")
+        self.undo_btn.clicked.connect(lambda: self.canvas.undo())
+        ref_layout.addWidget(self.undo_btn)
         self.accept_zones_btn = QPushButton("Accept Zones")
         self.accept_zones_btn.clicked.connect(self.accept_zones)
         ref_layout.addWidget(self.accept_zones_btn)
         self.canvas_group.content_layout.addLayout(ref_layout)
 
-        zone_help = QLabel("Left-click/drag = green inclusion zone   |   Right-click/drag = red exclusion zone")
+        zone_help = QLabel("Left-drag = inclusion, Right-drag = exclusion  |  Drag corners to edit  |  Click edge to add point  |  Ctrl+Z = undo")
         zone_help.setStyleSheet("color: #aaa; font-size: 11px;")
         self.canvas_group.content_layout.addWidget(zone_help)
         layout.addWidget(self.canvas_group)
@@ -1157,6 +1262,10 @@ class MainWindow(QMainWindow):
 
         self.mode_group.idClicked.connect(self.update_mode_visibility)
         self.update_mode_visibility()
+        # Global undo shortcut
+        from PyQt6.QtGui import QShortcut, QKeySequence
+        self._undo_shortcut = QShortcut(QKeySequence("Ctrl+Z"), self)
+        self._undo_shortcut.activated.connect(self.canvas.undo)
 
     def closest_color_name(self, bgr):
         b, g, r = [int(c) for c in bgr]
@@ -1910,9 +2019,8 @@ class MainWindow(QMainWindow):
         zones = self.zones
         # Log zone bounds so false positives can be diagnosed
         for z in zones.get("inclusion", []):
-            self.log.append(
-                f"Inclusion zone: x {z['x1']:.2f}-{z['x2']:.2f}, y {z['y1']:.2f}-{z['y2']:.2f}"
-            )
+            n = len(z.get("points", []))
+            self.log.append(f"Inclusion zone: {n} points")
         if mode == 0 and not zones.get("inclusion"):
             self.log.append("Warning: no inclusion zone — motion will be searched on the full frame")
         self.progress.setMaximum(len(videos))
