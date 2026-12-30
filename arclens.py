@@ -1147,6 +1147,18 @@ class MainWindow(QMainWindow):
         new_name.setPlaceholderText("Album name")
         form.addRow(new_name)
 
+        # Typing a new name selects the new-album radio
+        def on_new_text(t):
+            if t.strip():
+                new_radio.setChecked(True)
+        new_name.textChanged.connect(on_new_text)
+
+        # Selecting from the dropdown clears the text and selects existing
+        def on_combo(idx):
+            existing_radio.setChecked(True)
+            new_name.clear()
+        album_combo.currentIndexChanged.connect(on_combo)
+
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(dlg.accept)
         buttons.rejected.connect(dlg.reject)
