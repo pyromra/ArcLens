@@ -310,7 +310,12 @@ class ZoneCanvas(QLabel):
         ny = py / pix.height()
         return max(0.0, min(1.0, nx)), max(0.0, min(1.0, ny))
 
+    def set_drawing_enabled(self, enabled: bool):
+        self._drawing_enabled = enabled
+
     def mousePressEvent(self, event):
+        if not getattr(self, "_drawing_enabled", True):
+            return
         if self.eyedropper_mode and self.original_frame is not None:
             self._pick_color(event.pos())
             return
@@ -345,11 +350,15 @@ class ZoneCanvas(QLabel):
         self.setCursor(Qt.CursorShape.ArrowCursor)
 
     def mouseMoveEvent(self, event):
+        if not getattr(self, "_drawing_enabled", True):
+            return
         if self.drawing and self.start_point:
             self.current_rect = (self.start_point, event.pos())
             self.update()
 
     def mouseReleaseEvent(self, event):
+        if not getattr(self, "_drawing_enabled", True):
+            return
         if not self.drawing or not self.start_point or self.current_mode is None:
             return
 
@@ -1531,6 +1540,8 @@ class MainWindow(QMainWindow):
             self.log.append("Abort requested...")
         self.run_btn.setText("Start Analysis")
         self._analyzing = False
+        self.set_controls_enabled(True)
+        self.canvas.set_drawing_enabled(True)
 
     def start_analysis(self):
         selected_cameras = self.get_selected_cameras()
@@ -1622,6 +1633,11 @@ class MainWindow(QMainWindow):
         self.run_btn.setEnabled(True)
         self._analyzing = True
         self.status.setText("Analyzing...")
+        # Disable other controls and canvas drawing; keep Settings and Abort available
+        self.set_controls_enabled(False)
+        self.about_btn.setEnabled(True)
+        self.run_btn.setEnabled(True)
+        self.canvas.set_drawing_enabled(False)
 
         immich_config = {}
         if self.output_combo.currentIndex() == 1 and self.immich_album_id:
@@ -1648,6 +1664,8 @@ class MainWindow(QMainWindow):
         self.run_btn.setEnabled(True)
         self._analyzing = False
         self.status.setText("Finished")
+        self.set_controls_enabled(True)
+        self.canvas.set_drawing_enabled(True)
         count = getattr(self, "_last_hit_count", 0)
         self.log.append(f"Analysis complete. {count} video(s) flagged.")
         self.progress.setValue(self.progress.maximum())
