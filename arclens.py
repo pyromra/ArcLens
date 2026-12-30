@@ -23,7 +23,7 @@ from PyQt6.QtWidgets import (
     QPushButton, QLabel, QComboBox, QFileDialog, QDateEdit,
     QSpinBox, QDoubleSpinBox, QProgressBar, QTextEdit, QListWidget,
     QListWidgetItem, QScrollArea, QGridLayout, QGroupBox, QRadioButton,
-    QButtonGroup, QMessageBox, QLineEdit, QSlider, QColorDialog
+    QButtonGroup, QMessageBox, QLineEdit, QSlider, QColorDialog, QSizePolicy
 )
 from PyQt6.QtCore import Qt, QDate, QThread, pyqtSignal, QPoint, QTimer
 from PyQt6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QIcon, QBrush
