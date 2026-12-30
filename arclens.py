@@ -25,7 +25,7 @@ from PyQt6.QtWidgets import (
     QListWidgetItem, QScrollArea, QGridLayout, QGroupBox, QRadioButton,
     QButtonGroup, QMessageBox, QLineEdit, QSlider, QColorDialog
 )
-from PyQt6.QtCore import Qt, QDate, QThread, pyqtSignal, QPoint
+from PyQt6.QtCore import Qt, QDate, QThread, pyqtSignal, QPoint, QTimer
 from PyQt6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QIcon, QBrush
 
 # ====================== CONFIG ======================
