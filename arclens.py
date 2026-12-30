@@ -788,7 +788,22 @@ class CollapsibleSection(QWidget):
     def toggle(self):
         self._open = not self._open
         self.content.setVisible(self._open)
+        # When collapsed, ignore the content's minimum size so the window can shrink
+        if self._open:
+            self.content.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        else:
+            self.content.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         self.set_title(self.header.text().split("  ", 1)[-1])
+        # Ask the top-level window to shrink/grow to fit in both directions
+        win = self.window()
+        if win is not None:
+            win.layout().activate()
+            def _fit():
+                win.adjustSize()
+                # Also update minimum size so the user can shrink further if needed
+                hint = win.sizeHint()
+                win.setMinimumSize(max(400, hint.width()), max(200, hint.height()))
+            QTimer.singleShot(0, _fit)
 
     def set_open(self, open_: bool):
         if self._open != open_:
@@ -825,6 +840,7 @@ class MainWindow(QMainWindow):
         central = QWidget()
         self.setCentralWidget(central)
         layout = QVBoxLayout(central)
+        layout.setSizeConstraint(QVBoxLayout.SizeConstraint.SetMinimumSize)
 
         # Header with logo and About button
         header = QHBoxLayout()
