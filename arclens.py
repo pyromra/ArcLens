@@ -29,7 +29,7 @@ from PyQt6.QtCore import Qt, QDate, QThread, pyqtSignal, QPoint, QTimer
 from PyQt6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QIcon, QBrush
 
 # ====================== CONFIG ======================
-APP_VERSION = "1.0.3"
+APP_VERSION = "1.0.4"
 DEFAULT_ROOT = Path("/mnt/cameras")
 ZONES_FILE = Path("motion_zones.json")
 SETTINGS_FILE = Path("arclens_settings.json")
@@ -146,6 +146,9 @@ class ImmichClient:
 
     def add_assets_to_album(self, album_id: str, asset_ids: list) -> dict:
         return self._request("PUT", f"/albums/{album_id}/assets", {"ids": asset_ids})
+
+    def remove_assets_from_album(self, album_id: str, asset_ids: list) -> dict:
+        return self._request("DELETE", f"/albums/{album_id}/assets", {"ids": asset_ids})
 
     def search_asset_by_filename(self, filename: str) -> str | None:
         """Best-effort search for an asset by original filename."""
@@ -842,31 +845,40 @@ class AnalysisWorker(QThread):
             if hit:
                 results.append({"video": str(video_path), "hit": True, "mode": self.mode})
                 self.result_written.emit(str(video_path))
-                # Write raw hits as we go so a crash can resume
                 pd.DataFrame(results).to_csv(self.output_csv, index=False)
-
-        # Resolve overlapping hits: keep a clip only if its unique footage has a hit,
-        # but always keep at least one clip from each overlapping group.
-        if results and self._running:
-            self.log.emit("Resolving overlapping hits...")
-            kept = self._resolve_overlaps(results, model)
-            self.log.emit(f"Kept {len(kept)} of {len(results)} hits after overlap check")
-            results = [{"video": str(v), "hit": True, "mode": self.mode} for v in kept]
-            pd.DataFrame(results).to_csv(self.output_csv, index=False)
-            # Add only the kept clips to Immich
-            if self._immich_client and self.immich_config.get("album_id"):
-                for v in kept:
+                # Add to Immich immediately
+                if self._immich_client and self.immich_config.get("album_id"):
                     try:
-                        asset_id = self._immich_client.search_asset_by_filename(Path(v).name)
+                        asset_id = self._immich_client.search_asset_by_filename(Path(video_path).name)
                         if asset_id:
                             self._immich_client.add_assets_to_album(
                                 self.immich_config["album_id"], [asset_id]
                             )
-                            self.log.emit(f"Added to Immich album: {Path(v).name}")
+                            results[-1]["asset_id"] = asset_id
+                            self.log.emit(f"Added to Immich album: {Path(video_path).name}")
                         else:
-                            self.log.emit(f"Immich: asset not found for {Path(v).name}. Check the path mapping in Settings if paths differ.")
+                            self.log.emit(f"Immich: asset not found for {Path(video_path).name}. Check the path mapping in Settings if paths differ.")
                     except Exception as e:
                         self.log.emit(f"Immich error: {e}")
+
+        # After the main pass, resolve overlaps and remove discarded clips from the album
+        if results and self._running:
+            self.log.emit("Resolving overlapping hits...")
+            kept_paths = set(str(v) for v in self._resolve_overlaps(results, model))
+            discarded = [r for r in results if r["video"] not in kept_paths]
+            self.log.emit(f"Kept {len(kept_paths)} of {len(results)} hits after overlap check")
+            if discarded and self._immich_client and self.immich_config.get("album_id"):
+                ids = [r["asset_id"] for r in discarded if r.get("asset_id")]
+                if ids:
+                    try:
+                        self._immich_client.remove_assets_from_album(
+                            self.immich_config["album_id"], ids
+                        )
+                        self.log.emit(f"Removed {len(ids)} overlapping clip(s) from Immich album")
+                    except Exception as e:
+                        self.log.emit(f"Immich remove error: {e}")
+            results = [r for r in results if r["video"] in kept_paths]
+            pd.DataFrame(results).to_csv(self.output_csv, index=False)
 
         hit_count = sum(1 for r in results if r.get("hit"))
         self.hit_count.emit(hit_count)
