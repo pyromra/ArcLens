@@ -92,6 +92,10 @@ For album integration the API key needs:
 
 Set the server URL and key in Settings. If ArcLens paths differ from Immich paths, set the path mapping there. Hits are added as they are found. After the run, overlapping clips that are discarded are removed from the album.
 
+See [docs/immich-setup.md](docs/immich-setup.md) for the full setup, permissions, resume behavior, and the local log file.
+
+The launcher (see [BUILD_LAUNCHER.md](BUILD_LAUNCHER.md)) can track **main** or **dev**. No token is required for this public repository.
+
 ## Video File Naming Scheme
 
 ArcLens does not require UniFi. It needs the camera name and a date (and, for overlap filtering, a time range) in the **filename** or a parent folder name.
