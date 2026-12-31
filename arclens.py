@@ -29,7 +29,7 @@ from PyQt6.QtCore import Qt, QDate, QThread, pyqtSignal, QPoint, QTimer
 from PyQt6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QIcon, QBrush
 
 # ====================== CONFIG ======================
-APP_VERSION = "1.0.10"
+APP_VERSION = "1.0.11"
 DEFAULT_ROOT = Path("/mnt/cameras")
 ZONES_FILE = Path("motion_zones.json")
 SETTINGS_FILE = Path("arclens_settings.json")
@@ -947,12 +947,12 @@ class AnalysisWorker(QThread):
                     kept.extend(winners)
                     dropped = [v.name for v, s, e, h in unique_hits if not h]
                     if dropped:
-                        self.log.emit(f"Dropped (no unique hit): {', '.join(dropped)}")
+                        self.log.emit(f"Dropped (unique portion had no hit): {', '.join(dropped)}")
                 else:
                     # Neither unique portion hit — keep the longest
                     longest = max(cluster, key=lambda x: (x[3] - x[2]).total_seconds())
                     kept.append(longest[0])
-                    self.log.emit(f"No unique hits in overlap; kept longest: {longest[0].name}")
+                    self.log.emit(f"Unique portions had no hit; kept longest: {longest[0].name}")
         return kept
 
     def _subtract_ranges(self, start, end, others):
