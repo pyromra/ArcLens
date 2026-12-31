@@ -29,7 +29,7 @@ from PyQt6.QtCore import Qt, QDate, QThread, pyqtSignal, QPoint, QTimer
 from PyQt6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QIcon, QBrush
 
 # ====================== CONFIG ======================
-APP_VERSION = "1.1.2"
+APP_VERSION = "1.1.3"
 DEFAULT_ROOT = Path("/mnt/cameras")
 ZONES_FILE = Path("motion_zones.json")
 SETTINGS_FILE = Path("arclens_settings.json")
@@ -2453,11 +2453,16 @@ class MainWindow(QMainWindow):
             return
         # Sample a subset so the pass stays bounded
         if len(videos) > 200:
-            QMessageBox.information(
+            reply = QMessageBox.question(
                 self, "Many videos",
                 f"Found {len(videos)} videos in this range.\n\n"
-                "Discovery samples the first 200 only. Narrow the dates if you need the rest."
+                "Discovery samples the first 200 only. Narrow the dates if you need the rest.\n\n"
+                "Continue with the first 200?",
+                QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
             )
+            if reply != QMessageBox.StandardButton.Ok:
+                self.log.append("Discovery cancelled — more than 200 videos.")
+                return
             self.log.append(f"Warning: {len(videos)} videos found; sampling the first 200.")
         videos = videos[:200]
         self.log.append(f"Finding people/cars in {len(videos)} video(s) (sampled)...")
