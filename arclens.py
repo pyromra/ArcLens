@@ -29,7 +29,7 @@ from PyQt6.QtCore import Qt, QDate, QThread, pyqtSignal, QPoint, QTimer
 from PyQt6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QIcon, QBrush
 
 # ====================== CONFIG ======================
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 DEFAULT_ROOT = Path("/mnt/cameras")
 ZONES_FILE = Path("motion_zones.json")
 SETTINGS_FILE = Path("arclens_settings.json")
@@ -842,25 +842,157 @@ class AnalysisWorker(QThread):
             if hit:
                 results.append({"video": str(video_path), "hit": True, "mode": self.mode})
                 self.result_written.emit(str(video_path))
-                df = pd.DataFrame(results)
-                df.to_csv(self.output_csv, index=False)
-                # Immich integration
-                if self._immich_client and self.immich_config.get("album_id"):
+                # Write raw hits as we go so a crash can resume
+                pd.DataFrame(results).to_csv(self.output_csv, index=False)
+
+        # Resolve overlapping hits: keep a clip only if its unique footage has a hit,
+        # but always keep at least one clip from each overlapping group.
+        if results and self._running:
+            self.log.emit("Resolving overlapping hits...")
+            kept = self._resolve_overlaps(results, model)
+            self.log.emit(f"Kept {len(kept)} of {len(results)} hits after overlap check")
+            results = [{"video": str(v), "hit": True, "mode": self.mode} for v in kept]
+            pd.DataFrame(results).to_csv(self.output_csv, index=False)
+            # Add only the kept clips to Immich
+            if self._immich_client and self.immich_config.get("album_id"):
+                for v in kept:
                     try:
-                        asset_id = self._immich_client.search_asset_by_filename(Path(video_path).name)
+                        asset_id = self._immich_client.search_asset_by_filename(Path(v).name)
                         if asset_id:
                             self._immich_client.add_assets_to_album(
                                 self.immich_config["album_id"], [asset_id]
                             )
-                            self.log.emit(f"Added to Immich album: {Path(video_path).name}")
+                            self.log.emit(f"Added to Immich album: {Path(v).name}")
                         else:
-                            self.log.emit(f"Immich: asset not found for {Path(video_path).name}. Check the path mapping in Settings if paths differ.")
+                            self.log.emit(f"Immich: asset not found for {Path(v).name}. Check the path mapping in Settings if paths differ.")
                     except Exception as e:
                         self.log.emit(f"Immich error: {e}")
 
         hit_count = sum(1 for r in results if r.get("hit"))
         self.hit_count.emit(hit_count)
         self.finished.emit()
+
+    def _resolve_overlaps(self, results, model):
+        """Group overlapping hits by camera. Keep a clip if its unique time has a hit.
+        If no unique portion has a hit, keep the longest clip in the group."""
+        from datetime import datetime
+        parsed = []
+        unparsed = []
+        for r in results:
+            info = parse_video_time_range(Path(r["video"]))
+            if info:
+                parsed.append((Path(r["video"]), info[0], info[1], info[2]))
+            else:
+                unparsed.append(Path(r["video"]))
+        # Group by camera, then cluster overlaps
+        from collections import defaultdict
+        by_cam = defaultdict(list)
+        for item in parsed:
+            by_cam[item[1]].append(item)
+        kept = list(unparsed)
+        for cam, items in by_cam.items():
+            items.sort(key=lambda x: x[2])  # by start
+            clusters = []
+            for item in items:
+                if not clusters or item[2] > clusters[-1][-1][3]:
+                    clusters.append([item])
+                else:
+                    clusters[-1].append(item)
+            for cluster in clusters:
+                if len(cluster) == 1:
+                    kept.append(cluster[0][0])
+                    continue
+                # Unique ranges and recheck
+                unique_hits = []
+                for v, c, start, end in cluster:
+                    # Unique = parts not covered by any other clip in the cluster
+                    others = [(s, e) for vv, cc, s, e in cluster if vv != v]
+                    unique = self._subtract_ranges(start, end, others)
+                    hit_unique = False
+                    for us, ue in unique:
+                        if self._range_has_hit(v, us, ue, start, model):
+                            hit_unique = True
+                            break
+                    unique_hits.append((v, start, end, hit_unique))
+                winners = [v for v, s, e, h in unique_hits if h]
+                if winners:
+                    kept.extend(winners)
+                    dropped = [v.name for v, s, e, h in unique_hits if not h]
+                    if dropped:
+                        self.log.emit(f"Dropped (no unique hit): {', '.join(dropped)}")
+                else:
+                    # Neither unique portion hit — keep the longest
+                    longest = max(cluster, key=lambda x: (x[3] - x[2]).total_seconds())
+                    kept.append(longest[0])
+                    self.log.emit(f"No unique hits in overlap; kept longest: {longest[0].name}")
+        return kept
+
+    def _subtract_ranges(self, start, end, others):
+        """Return sub-ranges of [start, end] not covered by others."""
+        segs = [(start, end)]
+        for os_, oe in others:
+            new_segs = []
+            for s, e in segs:
+                if oe <= s or os_ >= e:
+                    new_segs.append((s, e))
+                else:
+                    if s < os_:
+                        new_segs.append((s, os_))
+                    if e > oe:
+                        new_segs.append((oe, e))
+            segs = [(s, e) for s, e in new_segs if e > s]
+        return segs
+
+    def _range_has_hit(self, path, range_start, range_end, clip_start, model):
+        """Seek to the unique range and run detection only there."""
+        cap = cv2.VideoCapture(str(path))
+        if not cap.isOpened():
+            return False
+        fps = cap.get(cv2.CAP_PROP_FPS) or 15
+        offset = (range_start - clip_start).total_seconds()
+        duration = (range_end - range_start).total_seconds()
+        if duration <= 0:
+            cap.release()
+            return False
+        cap.set(cv2.CAP_PROP_POS_MSEC, max(0, offset * 1000))
+        frame_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        frame_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        roi_mask = self._build_roi_mask(frame_w, frame_h)
+        prev_gray = None
+        frames_to_check = max(1, int(duration * fps / PROCESS_EVERY_N_FRAMES))
+        hit = False
+        for _ in range(frames_to_check * 2):  # small buffer
+            ret, frame = cap.read()
+            if not ret:
+                break
+            # Stop if we've passed the unique range
+            pos_sec = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0
+            if pos_sec > offset + duration + 0.5:
+                break
+            if self.mode == 0:
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                gray = cv2.GaussianBlur(gray, (21, 21), 0)
+                if prev_gray is not None:
+                    diff = cv2.absdiff(prev_gray, gray)
+                    _, thresh = cv2.threshold(diff, 40, 255, cv2.THRESH_BINARY)
+                    thresh = cv2.bitwise_and(thresh, thresh, mask=roi_mask)
+                    if np.count_nonzero(thresh) > 1000:
+                        hit = True
+                        break
+                prev_gray = gray
+            elif self.mode in (2, 3) and model is not None:
+                res = model(frame, classes=[0, 2], conf=0.4, verbose=False)
+                if res and len(res[0].boxes) > 0:
+                    for box in res[0].boxes.xyxy.cpu().numpy():
+                        cx = int((box[0] + box[2]) / 2)
+                        cy = int((box[1] + box[3]) / 2)
+                        if 0 <= cy < frame_h and 0 <= cx < frame_w and roi_mask[cy, cx] > 0:
+                            hit = True
+                            break
+                if hit:
+                    break
+        cap.release()
+        return hit
 
     def _build_roi_mask(self, frame_w, frame_h):
         mask = np.zeros((frame_h, frame_w), dtype=np.uint8)
