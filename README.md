@@ -1,28 +1,54 @@
 # ArcLens
 
-A desktop GUI application for analyzing archived security camera footage. Supports multiple detection modes with zone drawing, color selection, and efficient date-aware scanning of large video archives.
+A desktop GUI application for analyzing archived security camera footage. Supports multiple detection modes with zone drawing, color selection, Immich album integration, and efficient date-aware scanning of large video archives.
+
+ArcLens is camera-agnostic. It is not affiliated with or endorsed by Ubiquiti or UniFi.
 
 ## Features
 
 - **Detection Modes**
-  - Color matching (with eyedropper, color wheel, and video sampling)
-  - Motion detection within a user-drawn zone
+  - Motion detection within a user-drawn zone (default), with a sensitivity slider
+  - Color matching (eyedropper, color wheel, video sampling, variance slider)
   - Person / Car detection (YOLOv8) within a zone
   - Person / Car + color filter
+
+- **Zone drawing**
+  - Inclusion zones (left-drag, green) and exclusion zones (right-drag, red)
+  - Semi-transparent fills
+  - Editable polygons: drag corners, click an edge to add a point, drag inside to move
+  - Right-click a shape for Delete point / Delete shape
+  - Undo / Redo (Ctrl+Z / Ctrl+Y)
+  - Zones are stored per camera for the session
+  - No inclusion zone means the full frame (with a confirmation)
 
 - **Smart scanning**
   - Date-aware folder walking (skips day folders outside the selected range)
   - Works with local paths, `smb://` shares (via GVFS/gio on Linux), and Windows UNC paths
-  - Live progress indicator during camera discovery
+  - Live progress during camera discovery, with a cancel button
+  - Per-day video counts in the log
 
-- **Zone drawing**
-  - Draw exclusion / motion zones on a reference video frame
-  - Normalized coordinates (works across different resolutions)
+- **Output**
+  - CSV file, or Immich Album
+  - Immich: add hits as they are found; remove overlapping clips after cleanup
+  - Resume: skips clips already in the Immich album, and skips entries in the matching local log
+  - Immich log CSV is named from start date, end date, and mode
+
+- **Overlap handling**
+  - Drops a shorter clip only when its entire time range is inside a longer clip
+  - For overlapping hits, keeps a clip if its unique portion has a hit
+  - If neither unique portion has a hit, keeps the longest so the event is not lost
+
+- **Progress**
+  - Step tracker (Step 1 of 2: Analyzing, Step 2 of 2: Cleanup)
+  - Processed / Remaining counts
+  - Second progress bar during the cleanup phase
+  - Start Analysis becomes Abort while running
 
 - **Other**
-  - Incremental CSV output with resume support
-  - Camera selection checkboxes
-  - Default date range: last 7 days
+  - Settings dialog: default output mode, default root path, Immich connection, clear local logs
+  - Reference frame cache per camera (survives a restart, size-limited)
+  - Rotating file logs (last 10)
+  - Collapsible Drawing Zone and Extracted Faces / Cars sections
 
 ## Requirements
 
@@ -32,15 +58,10 @@ A desktop GUI application for analyzing archived security camera footage. Suppor
 ## Installation
 
 ```bash
-# Clone the repo
 git clone https://github.com/pyromra/ArcLens.git
 cd ArcLens
-
-# Create a virtual environment (recommended)
 python -m venv venv
 source venv/bin/activate   # On Windows: venv\Scripts\activate
-
-# Install dependencies
 pip install -r requirements.txt
 ```
 
@@ -50,26 +71,30 @@ pip install -r requirements.txt
 python arclens.py
 ```
 
-1. Enter the root path to your camera recordings (local folder, `smb://server/share`, or `//server/share`).
-2. Choose a date range.
-3. Click **Scan for Cameras**.
-4. Select the cameras you want to analyze.
-5. (Optional) Load a reference video and draw zones / pick a color.
-6. Choose a detection mode.
-7. Click **Start Analysis** and select an output CSV.
+1. Enter the root path (local folder, `smb://server/share`, or `//server/share`).
+2. Choose a date range (default is the last 7 days).
+3. Click **Scan for Cameras** and check the cameras to analyze.
+4. Load a reference video and draw zones. Click **Accept Zones**.
+5. Choose a detection mode and an output (CSV or Immich Album).
+6. Click **Start Analysis**.
 
-## Notes
+## Immich
 
-- On Linux (including Bazzite), `smb://` paths are mounted automatically via `gio` when possible.
-- YOLO model (`yolov8n.pt`) is downloaded automatically on first use of person/car modes.
-- The app keeps the GUI responsive by running scans and analysis in background threads.
+For album integration the API key needs:
 
+- `album.read`
+- `album.create`
+- `albumAsset.add`
+- `albumAsset.delete`
+- `asset.read`
+
+Set the server URL and key in Settings. If ArcLens paths differ from Immich paths, set the path mapping there. Hits are added as they are found. After the run, overlapping clips that are discarded are removed from the album.
 
 ## Video File Naming Scheme
 
-ArcLens is camera-agnostic. It does not require UniFi (or any specific brand). It only needs the camera name and a date (and, for overlap filtering, a time range) to be present in the **filename** or a parent folder name.
+ArcLens does not require UniFi. It needs the camera name and a date (and, for overlap filtering, a time range) in the **filename** or a parent folder name.
 
-### Required for basic scanning and date filtering
+### Required for scanning and date filtering
 
 The filename or a parent folder must contain a date in one of these forms:
 
@@ -79,43 +104,20 @@ The filename or a parent folder must contain a date in one of these forms:
 The camera name is taken from the start of the filename, before the first date.  
 Example: `Front Door 12-7-2026, ....mp4` → camera is `Front Door`.
 
-### Required for skipping clips fully contained inside a longer clip
+### Required for overlap filtering
 
-To remove shorter videos that sit entirely inside a longer one of the same camera, the filename must include a start and end time in this UniFi-style pattern:
-
-```
-<Camera Name> <MM-DD-YYYY>, <H.MM.SSam/pm> <TZ> - <MM-DD-YYYY>, <H.MM.SSam/pm> <TZ>.mp4
-```
-
-Example:
+To drop contained clips and to check unique portions of overlaps, the filename should include a start and end time, for example:
 
 ```
-Front Door 12-7-2026, 5.40.18pm EST - 12-7-2026, 5.41.00pm EST.mp4
+Front Door 12-2-2026, 1.46.03pm EST - 12-2-2026, 1.47.41pm EST.mp4
 ```
 
-Notes on this pattern:
-- Time uses dots (`.`) as separators and includes seconds.
-- `am`/`pm` is required.
-- A timezone abbreviation (e.g. `EST`) may appear; it is ignored.
-- The camera name is everything before the first date.
-- If a filename does not match this full pattern, the file is still analyzed; it is simply not eligible for the “contained clip” filter.
+Clips without a parseable time range are kept.
 
-### Folder layout
+## Notes
 
-Day folders are optional. If you use them, name them with a date in one of the formats above (example: `2026-12-07` or `12-07-2026`). ArcLens will skip day folders outside the selected date range.
-
-### Supported video extensions
-
-`.mp4`, `.mkv`, `.avi`, `.mov`, `.ts`, `.m4v`, `.wmv`
-
-### Making other camera systems work
-
-If your cameras use a different naming scheme, you can either:
-- Rename or symlink files to match the patterns above, or
-- Adjust the date and time-range parsers in `arclens.py` (`parse_date_from_string` and `parse_video_time_range`).
-
-The rest of the application (zones, detection modes, output) does not depend on the camera brand.
-
-## License
-
-MIT
+- On Linux (including Bazzite), `smb://` paths are mounted automatically via `gio` when possible.
+- YOLO model (`yolov8n.pt`) is downloaded automatically on first use of person/car modes.
+- Scans and analysis run in background threads so the GUI stays responsive.
+- Zones are kept for the current session only, per highlighted camera. Analysis uses the checked cameras.
+- See [CHANGELOG.md](CHANGELOG.md) for what changed in each minor version.
