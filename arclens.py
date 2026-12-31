@@ -933,32 +933,32 @@ class AnalysisWorker(QThread):
             all_clusters.extend(clusters)
         for ci, cluster in enumerate(all_clusters):
             self.cleanup_progress.emit(ci + 1, max(1, len(all_clusters)))
-                if len(cluster) == 1:
-                    kept.append(cluster[0][0])
-                    continue
-                # Unique ranges and recheck
-                unique_hits = []
-                for v, c, start, end in cluster:
-                    # Unique = parts not covered by any other clip in the cluster
-                    others = [(s, e) for vv, cc, s, e in cluster if vv != v]
-                    unique = self._subtract_ranges(start, end, others)
-                    hit_unique = False
-                    for us, ue in unique:
-                        if self._range_has_hit(v, us, ue, start, model):
-                            hit_unique = True
-                            break
-                    unique_hits.append((v, start, end, hit_unique))
-                winners = [v for v, s, e, h in unique_hits if h]
-                if winners:
-                    kept.extend(winners)
-                    dropped = [v.name for v, s, e, h in unique_hits if not h]
-                    if dropped:
-                        self.log.emit(f"Dropped (unique portion had no hit): {', '.join(dropped)}")
-                else:
-                    # Neither unique portion hit — keep the longest
-                    longest = max(cluster, key=lambda x: (x[3] - x[2]).total_seconds())
-                    kept.append(longest[0])
-                    self.log.emit(f"Unique portions had no hit; kept longest: {longest[0].name}")
+            if len(cluster) == 1:
+                kept.append(cluster[0][0])
+                continue
+            # Unique ranges and recheck
+            unique_hits = []
+            for v, c, start, end in cluster:
+                # Unique = parts not covered by any other clip in the cluster
+                others = [(s, e) for vv, cc, s, e in cluster if vv != v]
+                unique = self._subtract_ranges(start, end, others)
+                hit_unique = False
+                for us, ue in unique:
+                    if self._range_has_hit(v, us, ue, start, model):
+                        hit_unique = True
+                        break
+                unique_hits.append((v, start, end, hit_unique))
+            winners = [v for v, s, e, h in unique_hits if h]
+            if winners:
+                kept.extend(winners)
+                dropped = [v.name for v, s, e, h in unique_hits if not h]
+                if dropped:
+                    self.log.emit(f"Dropped (unique portion had no hit): {', '.join(dropped)}")
+            else:
+                # Neither unique portion hit — keep the longest
+                longest = max(cluster, key=lambda x: (x[3] - x[2]).total_seconds())
+                kept.append(longest[0])
+                self.log.emit(f"Unique portions had no hit; kept longest: {longest[0].name}")
         return kept
 
     def _subtract_ranges(self, start, end, others):
