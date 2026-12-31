@@ -29,7 +29,7 @@ from PyQt6.QtCore import Qt, QDate, QThread, pyqtSignal, QPoint, QTimer
 from PyQt6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QIcon, QBrush
 
 # ====================== CONFIG ======================
-APP_VERSION = "1.0.6"
+APP_VERSION = "1.0.7"
 DEFAULT_ROOT = Path("/mnt/cameras")
 ZONES_FILE = Path("motion_zones.json")
 SETTINGS_FILE = Path("arclens_settings.json")
@@ -1490,6 +1490,31 @@ class MainWindow(QMainWindow):
         self.canvas_group.content_layout.addWidget(zone_help)
         layout.addWidget(self.canvas_group)
 
+        # Status row aligned with the zone help line
+        status_row = QHBoxLayout()
+        self.status = QLabel("Ready")
+        status_row.addWidget(self.status)
+        self.spinner = QLabel("")
+        self.spinner.setFixedWidth(24)
+        self.spinner.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        status_row.addWidget(self.spinner)
+        status_row.addStretch()
+        layout.addLayout(status_row)
+        self._spinner_frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+        self._spinner_idx = 0
+        self._spinner_timer = QTimer()
+        self._spinner_timer.timeout.connect(self._spin)
+        self._spinner_active = False
+
+        # Processed / remaining counts under the status
+        counts_row = QHBoxLayout()
+        self.processed_label = QLabel("Processed: 0")
+        self.remaining_label = QLabel("Remaining: 0")
+        counts_row.addWidget(self.processed_label)
+        counts_row.addWidget(self.remaining_label)
+        counts_row.addStretch()
+        layout.addLayout(counts_row)
+
         # Collapsible extracted faces / cars (caret header)
         self.gallery_group = CollapsibleSection("Extracted Faces / Cars (select to search for)", start_open=False)
         self.gallery = QListWidget()
@@ -1510,18 +1535,6 @@ class MainWindow(QMainWindow):
         run_layout.addWidget(self.run_btn)
         self.progress = QProgressBar()
         run_layout.addWidget(self.progress)
-        self.status = QLabel("Ready")
-        run_layout.addWidget(self.status)
-        # Spinner
-        self.spinner = QLabel("")
-        self.spinner.setFixedWidth(24)
-        self.spinner.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        run_layout.addWidget(self.spinner)
-        self._spinner_frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
-        self._spinner_idx = 0
-        self._spinner_timer = QTimer()
-        self._spinner_timer.timeout.connect(self._spin)
-        self._spinner_active = False
         layout.addLayout(run_layout)
 
         self.log = QTextEdit()
@@ -2408,12 +2421,18 @@ class MainWindow(QMainWindow):
                 "album_id": self.immich_album_id,
             }
         self.worker = AnalysisWorker(videos, mode, zones, self.selected_color, self.color_variance, output_csv, immich_config, self.motion_slider.value())
-        self.worker.progress.connect(lambda cur, tot: self.progress.setValue(cur))
+        self.worker.progress.connect(self.on_analysis_progress)
         self.worker.log.connect(self.log.append)
         self.worker.result_written.connect(lambda v: self.log.append(f"Hit: {Path(v).name}"))
         self.worker.hit_count.connect(self.on_hit_count)
         self.worker.finished.connect(self.on_analysis_finished)
         self.worker.start()
+
+    def on_analysis_progress(self, current, total):
+        self.progress.setValue(current)
+        self.processed_label.setText(f"Processed: {current}")
+        self.remaining_label.setText(f"Remaining: {max(0, total - current)}")
+        self.status.setText(f"Analyzing {current}/{total}")
 
     def on_hit_count(self, count):
         self._last_hit_count = count
