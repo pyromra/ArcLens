@@ -29,7 +29,7 @@ from PyQt6.QtCore import Qt, QDate, QThread, pyqtSignal, QPoint, QTimer
 from PyQt6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QIcon, QBrush
 
 # ====================== CONFIG ======================
-APP_VERSION = "1.0.8"
+APP_VERSION = "1.0.9"
 DEFAULT_ROOT = Path("/mnt/cameras")
 ZONES_FILE = Path("motion_zones.json")
 SETTINGS_FILE = Path("arclens_settings.json")
@@ -2292,7 +2292,7 @@ class MainWindow(QMainWindow):
 
         video_exts = {".mp4", ".mkv", ".avi", ".mov", ".ts", ".m4v", ".wmv"}
         videos = []
-        self.log.append(f"Scanning {root} for selected cameras...")
+        self.log.append(f"Scanning {root} for videos from the selected cameras...")
         QApplication.processEvents()
 
         def collect(current):
