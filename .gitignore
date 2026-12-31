@@ -41,3 +41,12 @@ detections.csv
 motion_zones.json
 *.csv
 yolov8n.pt
+
+# Local secrets and settings (never commit)
+.github_token
+arclens_settings.json
+
+# Runtime data
+cache/
+logs/
+*.log
