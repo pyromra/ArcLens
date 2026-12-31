@@ -29,7 +29,7 @@ from PyQt6.QtCore import Qt, QDate, QThread, pyqtSignal, QPoint, QTimer
 from PyQt6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QIcon, QBrush
 
 # ====================== CONFIG ======================
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.1.2"
 DEFAULT_ROOT = Path("/mnt/cameras")
 ZONES_FILE = Path("motion_zones.json")
 SETTINGS_FILE = Path("arclens_settings.json")
@@ -1442,6 +1442,7 @@ class MainWindow(QMainWindow):
             self.mode_group.addButton(rb, i)
             mode_layout.addWidget(rb)
         mode_group.setLayout(mode_layout)
+        mode_group.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
         left_col.addWidget(mode_group)
 
         # Right side of left column: Root Path (top) + Dates (bottom)
@@ -1650,7 +1651,8 @@ class MainWindow(QMainWindow):
         zone_help = QLabel("Left-drag = inclusion  |  Right-drag = exclusion  |  Drag inside to move  |  Drag corners  |  Click edge to add point  |  Right-click shape for menu  |  Ctrl+Z undo")
         zone_help.setStyleSheet("color: #aaa; font-size: 11px;")
         self.canvas_group.content_layout.addWidget(zone_help)
-        layout.addWidget(self.canvas_group)
+        self.canvas_group.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        layout.addWidget(self.canvas_group, stretch=0)
 
         # Status row aligned with the zone help line
         status_row = QHBoxLayout()
@@ -1672,6 +1674,8 @@ class MainWindow(QMainWindow):
         counts_row = QHBoxLayout()
         self.processed_label = QLabel("Processed: 0")
         self.remaining_label = QLabel("Remaining: 0")
+        self.processed_label.setVisible(False)
+        self.remaining_label.setVisible(False)
         counts_row.addWidget(self.processed_label)
         counts_row.addWidget(self.remaining_label)
         counts_row.addStretch()
@@ -1690,13 +1694,15 @@ class MainWindow(QMainWindow):
         self.extract_btn.setToolTip("Scan the date range (up to 7 days) and list unique people/cars. Images last for this session only.")
         self.extract_btn.clicked.connect(self.find_people_cars)
         self.gallery_group.content_layout.addWidget(self.extract_btn)
-        layout.addWidget(self.gallery_group)
+        self.gallery.setMinimumHeight(120)
+        layout.addWidget(self.gallery_group, stretch=1)
 
         run_layout = QHBoxLayout()
         self.run_btn = QPushButton("Start Analysis")
         self.run_btn.clicked.connect(self.on_run_or_abort)
         self.run_btn.setEnabled(False)
         self._analyzing = False
+        self._discovering = False
         run_layout.addWidget(self.run_btn)
         self.progress = QProgressBar()
         run_layout.addWidget(self.progress)
@@ -2052,8 +2058,9 @@ class MainWindow(QMainWindow):
         self.color_group.setVisible(mode in (1, 3))
         self.gallery_group.setVisible(mode in (2, 3))
         self.target_group.setVisible(mode in (2, 3))
-        if mode in (2, 3) and not self.gallery_group._open:
-            pass  # stay collapsed until user opens or extract runs
+        if mode in (2, 3):
+            self.canvas_group.set_open(True)
+            self.gallery_group.set_open(True)
         # Collapse unused space so the window shrinks cleanly
         for w in (self.motion_group, self.color_group, self.gallery_group, self.target_group):
             if w.isVisible():
@@ -2445,8 +2452,18 @@ class MainWindow(QMainWindow):
             self.log.append("No videos found for discovery.")
             return
         # Sample a subset so the pass stays bounded
+        if len(videos) > 200:
+            QMessageBox.information(
+                self, "Many videos",
+                f"Found {len(videos)} videos in this range.\n\n"
+                "Discovery samples the first 200 only. Narrow the dates if you need the rest."
+            )
+            self.log.append(f"Warning: {len(videos)} videos found; sampling the first 200.")
         videos = videos[:200]
         self.log.append(f"Finding people/cars in {len(videos)} video(s) (sampled)...")
+        self.step_label.setText("Step: Finding people/cars")
+        self.run_btn.setText("Abort")
+        self._discovering = True
         self.gallery.clear()
         self._discovery_items = []
         zones = self.zones if (self.zones.get("inclusion") or self.zones.get("exclusion")) else self.canvas.get_all_zones()
@@ -2460,6 +2477,9 @@ class MainWindow(QMainWindow):
     def on_discovery_finished(self, items):
         self.show_spinner(False)
         self.status.setText("Ready")
+        self.step_label.setText("Step: idle")
+        self.run_btn.setText("Start Analysis")
+        self._discovering = False
         self._discovery_items = items
         for it in items:
             item = QListWidgetItem(f"{it['kind']}")
@@ -2502,6 +2522,15 @@ class MainWindow(QMainWindow):
             self.gallery_group.set_open(True)
 
     def on_run_or_abort(self):
+        if getattr(self, "_discovering", False):
+            if hasattr(self, "discovery_worker") and self.discovery_worker is not None:
+                self.discovery_worker.stop()
+            self.log.append("Discovery aborted.")
+            self._discovering = False
+            self.run_btn.setText("Start Analysis")
+            self.step_label.setText("Step: idle")
+            self.show_spinner(False)
+            return
         if self._analyzing:
             self.abort_analysis()
         else:
@@ -2517,6 +2546,7 @@ class MainWindow(QMainWindow):
         self.log.append(f"Stopped at {done} of {total}. {flagged} video(s) flagged so far. Partial results were kept.")
         self.run_btn.setText("Start Analysis")
         self._analyzing = False
+        self._discovering = False
         self.show_spinner(False)
         self.set_controls_enabled(True)
         self.canvas.set_drawing_enabled(True)
@@ -2731,6 +2761,8 @@ class MainWindow(QMainWindow):
         self.processed_label.setText(f"Processed: {current}")
         self.remaining_label.setText(f"Remaining: {max(0, total - current)}")
         self.status.setText(f"Analyzing {current}/{total}")
+        self.processed_label.setVisible(True)
+        self.remaining_label.setVisible(True)
         self.step_label.setText("Step 1 of 2: Analyzing")
 
     def on_cleanup_progress(self, current, total):
@@ -2747,12 +2779,16 @@ class MainWindow(QMainWindow):
         self.run_btn.setText("Start Analysis")
         self.run_btn.setEnabled(True)
         self._analyzing = False
+        self._discovering = False
         self.status.setText("Finished")
         self.show_spinner(False)
         self.set_controls_enabled(True)
         self.canvas.set_drawing_enabled(True)
         count = getattr(self, "_last_hit_count", 0)
         total = self.progress.maximum()
+        self.processed_label.setVisible(False)
+        self.remaining_label.setVisible(False)
+        self.step_label.setText("Step: idle")
         self.log.append(f"Analysis complete. Processed {total} video(s). {count} flagged.")
         if self.output_combo.currentIndex() == 1:
             self.log.append(f"Immich album: {self.immich_album_name or 'selected album'}")
