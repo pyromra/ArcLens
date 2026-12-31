@@ -4,6 +4,8 @@ A desktop GUI application for analyzing archived security camera footage. Suppor
 
 ArcLens is camera-agnostic. It is not affiliated with or endorsed by Ubiquiti or UniFi.
 
+**This project does not accept pull requests.** You are welcome to fork it.
+
 ## Features
 
 - **Detection Modes**
