@@ -29,7 +29,7 @@ from PyQt6.QtCore import Qt, QDate, QThread, pyqtSignal, QPoint, QTimer
 from PyQt6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QIcon, QBrush
 
 # ====================== CONFIG ======================
-APP_VERSION = "1.0.5"
+APP_VERSION = "1.0.6"
 DEFAULT_ROOT = Path("/mnt/cameras")
 ZONES_FILE = Path("motion_zones.json")
 SETTINGS_FILE = Path("arclens_settings.json")
@@ -149,6 +149,20 @@ class ImmichClient:
 
     def remove_assets_from_album(self, album_id: str, asset_ids: list) -> dict:
         return self._request("DELETE", f"/albums/{album_id}/assets", {"ids": asset_ids})
+
+    def album_filenames(self, album_id: str) -> set:
+        """Return original filenames already in the album."""
+        names = set()
+        try:
+            data = self._request("GET", f"/albums/{album_id}")
+            assets = data.get("assets", []) if isinstance(data, dict) else []
+            for a in assets:
+                name = a.get("originalFileName") or a.get("originalPath") or ""
+                if name:
+                    names.add(Path(name).name)
+        except Exception:
+            pass
+        return names
 
     def search_asset_by_filename(self, filename: str) -> str | None:
         """Best-effort search for an asset by original filename."""
@@ -2306,6 +2320,19 @@ class MainWindow(QMainWindow):
             return
 
         already_done = set()
+        # Immich mode: skip clips already in the selected album
+        if self.output_combo.currentIndex() == 1 and self.immich_album_id:
+            settings = load_settings()
+            try:
+                client = ImmichClient(settings.get("immich_url", ""), settings.get("immich_api_key", ""))
+                in_album = client.album_filenames(self.immich_album_id)
+                if in_album:
+                    for v in videos:
+                        if v.name in in_album:
+                            already_done.add(str(v))
+                    self.log.append(f"Immich album already has {len(in_album)} asset(s); skipping {sum(1 for v in videos if v.name in in_album)} matching video(s).")
+            except Exception as e:
+                self.log.append(f"Could not read Immich album contents: {e}")
         if output_csv.exists():
             try:
                 existing = pd.read_csv(output_csv)
