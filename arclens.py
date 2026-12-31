@@ -29,7 +29,7 @@ from PyQt6.QtCore import Qt, QDate, QThread, pyqtSignal, QPoint, QTimer
 from PyQt6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QIcon, QBrush
 
 # ====================== CONFIG ======================
-APP_VERSION = "1.0.11"
+APP_VERSION = "1.0.12"
 DEFAULT_ROOT = Path("/mnt/cameras")
 ZONES_FILE = Path("motion_zones.json")
 SETTINGS_FILE = Path("arclens_settings.json")
@@ -807,6 +807,7 @@ class CameraScanWorker(QThread):
 
 class AnalysisWorker(QThread):
     progress = pyqtSignal(int, int)
+    cleanup_progress = pyqtSignal(int, int)
     log = pyqtSignal(str)
     finished = pyqtSignal()
     result_written = pyqtSignal(str)
@@ -878,6 +879,7 @@ class AnalysisWorker(QThread):
         # After the main pass, resolve overlaps and remove discarded clips from the album
         if results and self._running:
             self.log.emit("Resolving overlapping hits...")
+            self.cleanup_progress.emit(0, len(results))
             kept_paths = set(str(v) for v in self._resolve_overlaps(results, model))
             discarded = [r for r in results if r["video"] not in kept_paths]
             self.log.emit(f"Kept {len(kept_paths)} of {len(results)} hits after overlap check")
@@ -918,6 +920,8 @@ class AnalysisWorker(QThread):
         for item in parsed:
             by_cam[item[1]].append(item)
         kept = list(unparsed)
+        # Build all clusters first so cleanup progress has a total
+        all_clusters = []
         for cam, items in by_cam.items():
             items.sort(key=lambda x: x[2])  # by start
             clusters = []
@@ -926,7 +930,9 @@ class AnalysisWorker(QThread):
                     clusters.append([item])
                 else:
                     clusters[-1].append(item)
-            for cluster in clusters:
+            all_clusters.extend(clusters)
+        for ci, cluster in enumerate(all_clusters):
+            self.cleanup_progress.emit(ci + 1, max(1, len(all_clusters)))
                 if len(cluster) == 1:
                     kept.append(cluster[0][0])
                     continue
@@ -1514,6 +1520,8 @@ class MainWindow(QMainWindow):
         counts_row.addWidget(self.remaining_label)
         counts_row.addStretch()
         layout.addLayout(counts_row)
+        self.step_label = QLabel("Step: idle")
+        layout.addWidget(self.step_label)
 
         # Collapsible extracted faces / cars (caret header)
         self.gallery_group = CollapsibleSection("Extracted Faces / Cars (select to search for)", start_open=False)
@@ -1536,6 +1544,9 @@ class MainWindow(QMainWindow):
         self.progress = QProgressBar()
         run_layout.addWidget(self.progress)
         layout.addLayout(run_layout)
+        self.cleanup_progress = QProgressBar()
+        self.cleanup_progress.setVisible(False)
+        layout.addWidget(self.cleanup_progress)
 
         self.log = QTextEdit()
         self.log.setReadOnly(True)
@@ -2457,6 +2468,7 @@ class MainWindow(QMainWindow):
             }
         self.worker = AnalysisWorker(videos, mode, zones, self.selected_color, self.color_variance, output_csv, immich_config, self.motion_slider.value())
         self.worker.progress.connect(self.on_analysis_progress)
+        self.worker.cleanup_progress.connect(self.on_cleanup_progress)
         self.worker.log.connect(self.log.append)
         self.worker.result_written.connect(lambda v: self.log.append(f"Hit: {Path(v).name}"))
         self.worker.hit_count.connect(self.on_hit_count)
@@ -2464,10 +2476,19 @@ class MainWindow(QMainWindow):
         self.worker.start()
 
     def on_analysis_progress(self, current, total):
+        self.progress.setMaximum(total)
         self.progress.setValue(current)
         self.processed_label.setText(f"Processed: {current}")
         self.remaining_label.setText(f"Remaining: {max(0, total - current)}")
         self.status.setText(f"Analyzing {current}/{total}")
+        self.step_label.setText("Step 1 of 2: Analyzing")
+
+    def on_cleanup_progress(self, current, total):
+        self.cleanup_progress.setVisible(True)
+        self.cleanup_progress.setMaximum(max(1, total))
+        self.cleanup_progress.setValue(current)
+        self.status.setText(f"Cleanup {current}/{total}")
+        self.step_label.setText("Step 2 of 2: Cleanup")
 
     def on_hit_count(self, count):
         self._last_hit_count = count
