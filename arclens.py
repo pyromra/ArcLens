@@ -29,10 +29,11 @@ from PyQt6.QtCore import Qt, QDate, QThread, pyqtSignal, QPoint, QTimer
 from PyQt6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QIcon, QBrush
 
 # ====================== CONFIG ======================
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 DEFAULT_ROOT = Path("/mnt/cameras")
 ZONES_FILE = Path("motion_zones.json")
 SETTINGS_FILE = Path("arclens_settings.json")
+DISCOVERY_DIR = Path("cache") / "discovery"
 
 # ====================== FILE LOGGING ======================
 # Logs live next to the script so they are easy to find regardless of cwd
@@ -199,6 +200,26 @@ def load_settings() -> dict:
 
 def save_settings(data: dict):
     SETTINGS_FILE.write_text(json.dumps(data, indent=2))
+
+def _other_instance_running() -> bool:
+    """True if another ArcLens process is already running."""
+    import os, subprocess
+    me = os.getpid()
+    try:
+        out = subprocess.check_output(["pgrep", "-f", "arclens.py"], text=True)
+        pids = [int(x) for x in out.split() if x.strip().isdigit()]
+        return any(pid != me for pid in pids)
+    except Exception:
+        return False
+
+def cleanup_discovery_files():
+    """Remove session discovery images."""
+    if DISCOVERY_DIR.exists():
+        for f in DISCOVERY_DIR.glob("*"):
+            try:
+                f.unlink()
+            except Exception:
+                pass
 
 def resolve_root_path(raw: str, log_fn=None) -> Path:
     r"""
@@ -805,6 +826,100 @@ class CameraScanWorker(QThread):
         self.progress.emit(checked[0])
         self.finished.emit(sorted(cameras))
 
+
+class DiscoveryWorker(QThread):
+    """Sample videos, cluster people/cars, keep one crop per cluster for this session."""
+    log = pyqtSignal(str)
+    progress = pyqtSignal(int, int)
+    finished = pyqtSignal(list)  # list of {path, kind, hist}
+
+    def __init__(self, videos, target, zones):
+        super().__init__()
+        self.videos = videos
+        self.target = target  # 0 person, 1 car, 2 both
+        self.zones = zones
+        self._running = True
+        self.clusters = []  # {hist, path, kind}
+
+    def stop(self):
+        self._running = False
+
+    def _hist(self, crop):
+        small = cv2.resize(crop, (32, 32))
+        hist = cv2.calcHist([small], [0, 1, 2], None, [8, 8, 8], [0, 256, 0, 256, 0, 256])
+        cv2.normalize(hist, hist)
+        return hist.flatten()
+
+    def _similar(self, h1, h2, kind):
+        if h1 is None or h2 is None:
+            return False
+        dist = cv2.compareHist(h1.astype("float32"), h2.astype("float32"), cv2.HISTCMP_CORREL)
+        return dist > (0.82 if kind == "person" else 0.75)
+
+    def run(self):
+        DISCOVERY_DIR.mkdir(parents=True, exist_ok=True)
+        model = YOLO("yolov8n.pt")
+        classes = []
+        if self.target in (0, 2):
+            classes.append(0)  # person
+        if self.target in (1, 2):
+            classes.append(2)  # car
+        total = len(self.videos)
+        saved = 0
+        for i, path in enumerate(self.videos):
+            if not self._running:
+                break
+            self.progress.emit(i + 1, total)
+            cap = cv2.VideoCapture(str(path))
+            if not cap.isOpened():
+                continue
+            # Sample about 1 frame per second
+            fps = cap.get(cv2.CAP_PROP_FPS) or 15
+            step = max(1, int(fps))
+            n = 0
+            while self._running and n < 30:  # cap samples per video
+                cap.set(cv2.CAP_PROP_POS_FRAMES, n * step)
+                ret, frame = cap.read()
+                if not ret:
+                    break
+                n += 1
+                res = model(frame, classes=classes, conf=0.4, verbose=False)
+                if not res or len(res[0].boxes) == 0:
+                    continue
+                for box in res[0].boxes:
+                    cls = int(box.cls[0])
+                    kind = "person" if cls == 0 else "car"
+                    x1, y1, x2, y2 = [int(v) for v in box.xyxy[0]]
+                    # For people, prefer the upper portion as a face-like crop
+                    if kind == "person":
+                        h = y2 - y1
+                        y2 = y1 + max(1, int(h * 0.4))
+                    crop = frame[max(0, y1):max(0, y2), max(0, x1):max(0, x2)]
+                    if crop.size == 0 or crop.shape[0] < 20 or crop.shape[1] < 20:
+                        continue
+                    hist = self._hist(crop)
+                    matched = False
+                    for c in self.clusters:
+                        if c["kind"] == kind and self._similar(hist, c["hist"], kind):
+                            matched = True
+                            break
+                    if matched:
+                        continue
+                    saved += 1
+                    out = DISCOVERY_DIR / f"{kind}_{saved}.jpg"
+                    cv2.imwrite(str(out), crop)
+                    self.clusters.append({"hist": hist, "path": str(out), "kind": kind})
+                    if len(self.clusters) >= 60:
+                        break
+                if len(self.clusters) >= 60:
+                    break
+            cap.release()
+            if len(self.clusters) >= 60:
+                self.log.emit("Reached 60 unique people/cars; stopping discovery.")
+                break
+        self.log.emit(f"Found {len(self.clusters)} unique people/cars")
+        self.finished.emit([{k: c[k] for k in ("path", "kind")} for c in self.clusters])
+
 class AnalysisWorker(QThread):
     progress = pyqtSignal(int, int)
     cleanup_progress = pyqtSignal(int, int)
@@ -813,7 +928,7 @@ class AnalysisWorker(QThread):
     result_written = pyqtSignal(str)
     hit_count = pyqtSignal(int)
 
-    def __init__(self, videos, mode, zones, color, variance, output_csv, immich_config=None, motion_sensitivity=5):
+    def __init__(self, videos, mode, zones, color, variance, output_csv, immich_config=None, motion_sensitivity=5, selected_refs=None, target=2):
         super().__init__()
         self.videos = videos
         self.mode = mode
@@ -822,6 +937,16 @@ class AnalysisWorker(QThread):
         self.color = color
         self.variance = variance
         self.motion_sensitivity = max(1, min(10, int(motion_sensitivity)))
+        self.selected_refs = selected_refs or []
+        self.target = target
+        self._ref_hists = []
+        for ref in self.selected_refs:
+            img = cv2.imread(ref)
+            if img is not None and img.size:
+                small = cv2.resize(img, (32, 32))
+                hist = cv2.calcHist([small], [0, 1, 2], None, [8, 8, 8], [0, 256, 0, 256, 0, 256])
+                cv2.normalize(hist, hist)
+                self._ref_hists.append(hist.flatten())
         self.output_csv = output_csv
         self.immich_config = immich_config or {}
         self._running = True
@@ -1116,26 +1241,43 @@ class AnalysisWorker(QThread):
                 prev_gray = gray
 
             elif self.mode in (2, 3):
-                results = model(frame, classes=[0, 2], conf=0.4, verbose=False)
+                classes = []
+                if self.target in (0, 2):
+                    classes.append(0)
+                if self.target in (1, 2):
+                    classes.append(2)
+                results = model(frame, classes=classes, conf=0.4, verbose=False)
                 if results and len(results[0].boxes) > 0:
-                    for box in results[0].boxes.xyxy.cpu().numpy():
-                        bx1, by1, bx2, by2 = map(int, box)
+                    for box in results[0].boxes:
+                        cls = int(box.cls[0])
+                        bx1, by1, bx2, by2 = map(int, box.xyxy[0])
                         cx = (bx1 + bx2) // 2
                         cy = (by1 + by2) // 2
-                        if 0 <= cx < frame_w and 0 <= cy < frame_h and roi_mask[cy, cx] > 0:
-                            if self.mode == 2:
-                                hit = True
-                                break
-                            else:
-                                crop = frame[by1:by2, bx1:bx2]
-                                if crop.size == 0 or self.color is None:
-                                    continue
-                                lower = np.array([max(0, c - self.variance) for c in self.color])
-                                upper = np.array([min(255, c + self.variance) for c in self.color])
-                                color_mask = cv2.inRange(crop, lower, upper)
-                                if np.count_nonzero(color_mask) > 200:
-                                    hit = True
-                                    break
+                        if not (0 <= cx < frame_w and 0 <= cy < frame_h and roi_mask[cy, cx] > 0):
+                            continue
+                        crop = frame[max(0, by1):max(0, by2), max(0, bx1):max(0, bx2)]
+                        if crop.size == 0:
+                            continue
+                        # If the user picked identities, require a match to one of them
+                        if self._ref_hists:
+                            if cls == 0:
+                                h = by2 - by1
+                                crop = frame[max(0, by1):max(0, by1 + int(h * 0.4)), max(0, bx1):max(0, bx2)]
+                            if crop.size == 0:
+                                continue
+                            small = cv2.resize(crop, (32, 32))
+                            hist = cv2.calcHist([small], [0, 1, 2], None, [8, 8, 8], [0, 256, 0, 256, 0, 256])
+                            cv2.normalize(hist, hist)
+                            matched = any(cv2.compareHist(hist.flatten().astype("float32"), rh.astype("float32"), cv2.HISTCMP_CORREL) > 0.8 for rh in self._ref_hists)
+                            if not matched:
+                                continue
+                        if self.mode == 3 and self.color is not None:
+                            lower = np.array([max(0, c - self.variance) for c in self.color])
+                            upper = np.array([min(255, c + self.variance) for c in self.color])
+                            if np.count_nonzero(cv2.inRange(frame, lower, upper)) < 200:
+                                continue
+                        hit = True
+                        break
                     if hit:
                         break
 
@@ -1338,6 +1480,20 @@ class MainWindow(QMainWindow):
         end_row.addWidget(self.end_date)
         date_layout.addLayout(end_row)
 
+        # Person / Car / Both (only for person/car modes)
+        self.target_group = QGroupBox("Look for")
+        target_layout = QHBoxLayout()
+        self.target_group_btns = QButtonGroup()
+        for i, label in enumerate(["Person", "Car", "Both"]):
+            rb = QRadioButton(label)
+            if i == 0:
+                rb.setChecked(True)
+            self.target_group_btns.addButton(rb, i)
+            target_layout.addWidget(rb)
+        self.target_group.setLayout(target_layout)
+        self.target_group.setVisible(False)
+        date_layout.addWidget(self.target_group)
+
         right_of_left.addLayout(date_layout)
 
         # Motion sensitivity (only visible for Motion in Zone)
@@ -1472,7 +1628,7 @@ class MainWindow(QMainWindow):
         self.canvas_group.content_layout.addWidget(self.canvas)
 
         ref_layout = QHBoxLayout()
-        self.ref_btn = QPushButton("Select Reference Video")
+        self.ref_btn = QPushButton("Set Zone from Video")
         self.ref_btn.clicked.connect(self.select_reference)
         ref_layout.addWidget(self.ref_btn)
         self.clear_zones_btn = QPushButton("Clear Zones")
@@ -1530,8 +1686,9 @@ class MainWindow(QMainWindow):
         self.gallery.setIconSize(self.gallery.sizeHint())
         self.gallery.setSelectionMode(QListWidget.SelectionMode.MultiSelection)
         self.gallery_group.content_layout.addWidget(self.gallery)
-        self.extract_btn = QPushButton("Extract from Reference")
-        self.extract_btn.clicked.connect(self.extract_references)
+        self.extract_btn = QPushButton("Find people/cars")
+        self.extract_btn.setToolTip("Scan the date range (up to 7 days) and list unique people/cars. Images last for this session only.")
+        self.extract_btn.clicked.connect(self.find_people_cars)
         self.gallery_group.content_layout.addWidget(self.extract_btn)
         layout.addWidget(self.gallery_group)
 
@@ -1565,6 +1722,13 @@ class MainWindow(QMainWindow):
         # Show where logs are going
         self.log.append(f"Log file: {self.log_file_path}")
         self.log.append("Zones are kept for this session only, per highlighted camera. Analysis uses the checked cameras.")
+        # Session discovery images: clear only if we are the only instance
+        DISCOVERY_DIR.mkdir(parents=True, exist_ok=True)
+        if not _other_instance_running():
+            cleanup_discovery_files()
+            self.log.append("Cleared previous discovery images (no other instance running).")
+        else:
+            self.log.append("Another instance is running; keeping existing discovery images.")
 
         self.current_frame = None
         self.reference_path = None
@@ -1887,10 +2051,11 @@ class MainWindow(QMainWindow):
         self.motion_group.setVisible(mode == 0)
         self.color_group.setVisible(mode in (1, 3))
         self.gallery_group.setVisible(mode in (2, 3))
+        self.target_group.setVisible(mode in (2, 3))
         if mode in (2, 3) and not self.gallery_group._open:
             pass  # stay collapsed until user opens or extract runs
         # Collapse unused space so the window shrinks cleanly
-        for w in (self.motion_group, self.color_group, self.gallery_group):
+        for w in (self.motion_group, self.color_group, self.gallery_group, self.target_group):
             if w.isVisible():
                 w.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
             else:
@@ -1980,7 +2145,7 @@ class MainWindow(QMainWindow):
         resolved = resolve_root_path(raw, self.log.append)
         start_dir = str(resolved) if resolved.exists() else str(Path.home())
         path, _ = QFileDialog.getOpenFileName(
-            self, "Select Reference Video", start_dir,
+            self, "Set Zone from Video", start_dir,
             "Video Files (*.mp4 *.mkv *.avi *.mov *.ts *.m4v)"
         )
         if not path:
@@ -2231,6 +2396,82 @@ class MainWindow(QMainWindow):
         self._update_zone_status()
         self.status.setText(f"Zones ready for {cam}")
 
+
+    def find_people_cars(self):
+        if self.mode_group.checkedId() not in (2, 3):
+            return
+        start = self.start_date.date().toPyDate()
+        end = self.end_date.date().toPyDate()
+        if (end - start).days > 7:
+            QMessageBox.information(self, "Date range", "Discovery is limited to 7 days. Narrow the range and try again.")
+            return
+        # Reuse the same video collection as analysis, but cap work
+        raw = self.root_input.text().strip()
+        if not raw:
+            QMessageBox.warning(self, "Root", "Set a root path first.")
+            return
+        root = resolve_root_path(raw, self.log.append)
+        if not root.exists():
+            self.log.append(f"Root path does not exist: {root}")
+            return
+        selected = [self.camera_list.item(i).text() for i in range(self.camera_list.count())
+                    if self.camera_list.item(i).checkState() == Qt.CheckState.Checked]
+        if not selected:
+            QMessageBox.warning(self, "Cameras", "Select at least one camera.")
+            return
+        start_dt = datetime(start.year, start.month, start.day)
+        end_dt = datetime(end.year, end.month, end.day)
+        video_exts = {".mp4", ".mkv", ".avi", ".mov", ".ts", ".m4v", ".wmv"}
+        videos = []
+        def collect(current):
+            try:
+                for entry in current.iterdir():
+                    if entry.is_dir():
+                        d = parse_date_from_string(entry.name)
+                        if d is None or (start_dt <= d <= end_dt):
+                            collect(entry)
+                        continue
+                    if entry.suffix.lower() not in video_exts:
+                        continue
+                    date = parse_date_from_string(str(entry))
+                    if date is None or not (start_dt <= date <= end_dt):
+                        continue
+                    if any(entry.stem.startswith(cam) for cam in selected):
+                        videos.append(entry)
+            except Exception:
+                pass
+        collect(root)
+        if not videos:
+            self.log.append("No videos found for discovery.")
+            return
+        # Sample a subset so the pass stays bounded
+        videos = videos[:200]
+        self.log.append(f"Finding people/cars in {len(videos)} video(s) (sampled)...")
+        self.gallery.clear()
+        self._discovery_items = []
+        zones = self.zones if (self.zones.get("inclusion") or self.zones.get("exclusion")) else self.canvas.get_all_zones()
+        self.discovery_worker = DiscoveryWorker(videos, self.target_group_btns.checkedId(), zones)
+        self.discovery_worker.log.connect(self.log.append)
+        self.discovery_worker.progress.connect(lambda c, t: self.status.setText(f"Finding {c}/{t}"))
+        self.discovery_worker.finished.connect(self.on_discovery_finished)
+        self.discovery_worker.start()
+        self.show_spinner(True)
+
+    def on_discovery_finished(self, items):
+        self.show_spinner(False)
+        self.status.setText("Ready")
+        self._discovery_items = items
+        for it in items:
+            item = QListWidgetItem(f"{it['kind']}")
+            pix = QPixmap(it["path"])
+            if not pix.isNull():
+                item.setIcon(QIcon(pix.scaled(96, 96, Qt.AspectRatioMode.KeepAspectRatio)))
+            item.setData(Qt.ItemDataRole.UserRole, it["path"])
+            self.gallery.addItem(item)
+        self.log.append(f"Discovery ready: {len(items)} unique item(s). Select one or more, then Start Analysis.")
+        if items:
+            self.gallery_group.set_open(True)
+
     def extract_references(self):
         if self.mode_group.checkedId() not in (2, 3):
             return
@@ -2466,7 +2707,16 @@ class MainWindow(QMainWindow):
                 "api_key": settings.get("immich_api_key", ""),
                 "album_id": self.immich_album_id,
             }
-        self.worker = AnalysisWorker(videos, mode, zones, self.selected_color, self.color_variance, output_csv, immich_config, self.motion_slider.value())
+        selected_refs = []
+        if mode in (2, 3):
+            for item in self.gallery.selectedItems():
+                path = item.data(Qt.ItemDataRole.UserRole)
+                if path:
+                    selected_refs.append(path)
+            if not selected_refs:
+                QMessageBox.information(self, "Select people/cars", "Run Find people/cars and select one or more results first.")
+                return
+        self.worker = AnalysisWorker(videos, mode, zones, self.selected_color, self.color_variance, output_csv, immich_config, self.motion_slider.value(), selected_refs, self.target_group_btns.checkedId())
         self.worker.progress.connect(self.on_analysis_progress)
         self.worker.cleanup_progress.connect(self.on_cleanup_progress)
         self.worker.log.connect(self.log.append)
@@ -2509,6 +2759,11 @@ class MainWindow(QMainWindow):
         else:
             self.log.append("Results written to the CSV you chose.")
         self.progress.setValue(self.progress.maximum())
+
+    def closeEvent(self, event):
+        if not _other_instance_running():
+            cleanup_discovery_files()
+        event.accept()
 
 def _excepthook(exc_type, exc_value, exc_tb):
     import traceback
