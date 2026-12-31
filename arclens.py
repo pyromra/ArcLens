@@ -29,7 +29,7 @@ from PyQt6.QtCore import Qt, QDate, QThread, pyqtSignal, QPoint, QTimer
 from PyQt6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QIcon, QBrush
 
 # ====================== CONFIG ======================
-APP_VERSION = "1.0.4"
+APP_VERSION = "1.0.5"
 DEFAULT_ROOT = Path("/mnt/cameras")
 ZONES_FILE = Path("motion_zones.json")
 SETTINGS_FILE = Path("arclens_settings.json")
@@ -877,6 +877,8 @@ class AnalysisWorker(QThread):
                         self.log.emit(f"Removed {len(ids)} overlapping clip(s) from Immich album")
                     except Exception as e:
                         self.log.emit(f"Immich remove error: {e}")
+                        if "albumAsset.delete" in str(e):
+                            self.log.emit("Add the albumAsset.delete permission to your Immich API key, then re-run to clean overlaps.")
             results = [r for r in results if r["video"] in kept_paths]
             pd.DataFrame(results).to_csv(self.output_csv, index=False)
 
@@ -1593,6 +1595,7 @@ class MainWindow(QMainWindow):
         key_edit = QLineEdit(settings.get("immich_api_key", ""))
         key_edit.setEchoMode(QLineEdit.EchoMode.Password)
         key_edit.setPlaceholderText("API key")
+        key_edit.setToolTip("Needs: album.read, album.create, albumAsset.add, albumAsset.delete, asset.read")
         form.addRow("Immich API Key:", key_edit)
 
         test_btn = QPushButton("Test Connection")
