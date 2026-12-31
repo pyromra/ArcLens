@@ -29,7 +29,7 @@ from PyQt6.QtCore import Qt, QDate, QThread, pyqtSignal, QPoint, QTimer
 from PyQt6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QIcon, QBrush
 
 # ====================== CONFIG ======================
-APP_VERSION = "1.0.9"
+APP_VERSION = "1.0.10"
 DEFAULT_ROOT = Path("/mnt/cameras")
 ZONES_FILE = Path("motion_zones.json")
 SETTINGS_FILE = Path("arclens_settings.json")
@@ -1657,6 +1657,38 @@ class MainWindow(QMainWindow):
         )
         about_label.setWordWrap(True)
         form.addRow(about_label)
+
+        clear_btn = QPushButton("Clear local log files")
+        clear_btn.setToolTip("Delete ArcLens CSV logs and the rotating app log files in the logs folder")
+        def _clear_logs():
+            reply = QMessageBox.question(
+                dlg, "Clear logs",
+                "Delete local ArcLens CSV logs and the app log files in the logs folder?\n\n"
+                "This does not change the Immich album.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+            removed = 0
+            for pattern in ("ArcLens_immich_log_*.csv", "ArcLens_*.csv"):
+                for f in Path.cwd().glob(pattern):
+                    try:
+                        f.unlink()
+                        removed += 1
+                    except Exception:
+                        pass
+            log_dir = Path("logs")
+            if log_dir.exists():
+                for f in log_dir.glob("arclens_*.log"):
+                    try:
+                        f.unlink()
+                        removed += 1
+                    except Exception:
+                        pass
+            QMessageBox.information(dlg, "Clear logs", f"Removed {removed} file(s).")
+            self.log.append(f"Cleared {removed} local log file(s).")
+        clear_btn.clicked.connect(_clear_logs)
+        form.addRow("", clear_btn)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(dlg.accept)
