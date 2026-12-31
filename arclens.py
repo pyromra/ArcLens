@@ -29,7 +29,7 @@ from PyQt6.QtCore import Qt, QDate, QThread, pyqtSignal, QPoint, QTimer
 from PyQt6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QIcon, QBrush
 
 # ====================== CONFIG ======================
-APP_VERSION = "1.0.7"
+APP_VERSION = "1.0.8"
 DEFAULT_ROOT = Path("/mnt/cameras")
 ZONES_FILE = Path("motion_zones.json")
 SETTINGS_FILE = Path("arclens_settings.json")
@@ -2281,8 +2281,11 @@ class MainWindow(QMainWindow):
             output_csv = Path(path)
         else:
             # Immich mode: still write a local CSV as a silent fallback log
-            output_csv = Path.cwd() / f"ArcLens_immich_log_{start.strftime('%Y-%m-%d')}.csv"
-            self.log.append(f"Immich mode: a local log CSV will also be written to {output_csv}")
+            mode_names = {0: "motion", 1: "color", 2: "person", 3: "person_color"}
+            mode_tag = mode_names.get(self.mode_group.checkedId(), "mode")
+            output_csv = Path.cwd() / f"ArcLens_immich_log_{start.strftime('%Y-%m-%d')}_to_{end.strftime('%Y-%m-%d')}_{mode_tag}.csv"
+            self.log.append(f"Immich mode: local log CSV is {output_csv.name}")
+            self.log.append("This file is reused only when the start date, end date, and detection mode match. A different range or mode uses a different file.")
             if not self.immich_album_id:
                 QMessageBox.warning(self, "Immich", "Select an Immich album first (click Choose...).")
                 return
