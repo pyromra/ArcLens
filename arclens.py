@@ -23,13 +23,13 @@ from PyQt6.QtWidgets import (
     QPushButton, QLabel, QComboBox, QFileDialog, QDateEdit,
     QSpinBox, QDoubleSpinBox, QProgressBar, QTextEdit, QListWidget,
     QListWidgetItem, QScrollArea, QGridLayout, QGroupBox, QRadioButton,
-    QButtonGroup, QMessageBox, QLineEdit, QSlider, QColorDialog
+    QButtonGroup, QMessageBox, QLineEdit, QSlider, QColorDialog, QSizePolicy
 )
 from PyQt6.QtCore import Qt, QDate, QThread, pyqtSignal, QPoint, QTimer
 from PyQt6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QIcon, QBrush
 
 # ====================== CONFIG ======================
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 DEFAULT_ROOT = Path("/mnt/cameras")
 ZONES_FILE = Path("motion_zones.json")
 SETTINGS_FILE = Path("arclens_settings.json")
@@ -146,6 +146,23 @@ class ImmichClient:
 
     def add_assets_to_album(self, album_id: str, asset_ids: list) -> dict:
         return self._request("PUT", f"/albums/{album_id}/assets", {"ids": asset_ids})
+
+    def remove_assets_from_album(self, album_id: str, asset_ids: list) -> dict:
+        return self._request("DELETE", f"/albums/{album_id}/assets", {"ids": asset_ids})
+
+    def album_filenames(self, album_id: str) -> set:
+        """Return original filenames already in the album."""
+        names = set()
+        try:
+            data = self._request("GET", f"/albums/{album_id}")
+            assets = data.get("assets", []) if isinstance(data, dict) else []
+            for a in assets:
+                name = a.get("originalFileName") or a.get("originalPath") or ""
+                if name:
+                    names.add(Path(name).name)
+        except Exception:
+            pass
+        return names
 
     def search_asset_by_filename(self, filename: str) -> str | None:
         """Best-effort search for an asset by original filename."""
@@ -292,8 +309,11 @@ def filter_contained_videos(videos, log=None):
             else:
                 keep.append(v)
                 kept_ranges.append((start, end))
-    if log and removed:
-        log(f"Removed {removed} video(s) fully contained within a longer clip")
+    if log:
+        if removed:
+            log(f"Removed {removed} video(s) fully contained within a longer clip")
+        if unparsed:
+            log(f"{len(unparsed)} video(s) had no time range in the filename and were kept")
     return keep
 
 
@@ -324,9 +344,10 @@ class ZoneCanvas(QLabel):
         self.setMinimumSize(960, 540)
         self.setStyleSheet("background: #222; border: 1px solid #555;")
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.image = None
         self.original_frame = None
-        self.inclusion_zones = []
+        self.inclusion_zones = []  # list of {"points": [(nx,ny), ...]}
         self.exclusion_zones = []
         self.drawing = False
         self.start_point = None
@@ -337,6 +358,11 @@ class ZoneCanvas(QLabel):
         self.scale_y = 1.0
         self.offset_x = 0
         self.offset_y = 0
+        self._undo_stack = []
+        self._redo_stack = []
+        self._drag_point = None  # (zone_list, zone_idx, point_idx)
+        self._drag_shape = None  # (zone_list, zone_idx, start_norm)
+        self._selected = None    # (zone_list, zone_idx)
 
     def set_frame(self, frame: np.ndarray):
         if frame is None:
@@ -381,6 +407,152 @@ class ZoneCanvas(QLabel):
     def set_drawing_enabled(self, enabled: bool):
         self._drawing_enabled = enabled
 
+    def _push_undo(self):
+        import copy
+        self._undo_stack.append(copy.deepcopy({
+            "inclusion": self.inclusion_zones,
+            "exclusion": self.exclusion_zones,
+        }))
+        if len(self._undo_stack) > 50:
+            self._undo_stack.pop(0)
+        self._redo_stack.clear()
+
+    def undo(self):
+        if not self._undo_stack:
+            return
+        import copy
+        self._redo_stack.append(copy.deepcopy({
+            "inclusion": self.inclusion_zones,
+            "exclusion": self.exclusion_zones,
+        }))
+        state = self._undo_stack.pop()
+        self.inclusion_zones = state["inclusion"]
+        self.exclusion_zones = state["exclusion"]
+        self.zone_updated.emit(self.inclusion_zones + self.exclusion_zones)
+        self.update()
+
+    def redo(self):
+        if not self._redo_stack:
+            return
+        import copy
+        self._undo_stack.append(copy.deepcopy({
+            "inclusion": self.inclusion_zones,
+            "exclusion": self.exclusion_zones,
+        }))
+        state = self._redo_stack.pop()
+        self.inclusion_zones = state["inclusion"]
+        self.exclusion_zones = state["exclusion"]
+        self.zone_updated.emit(self.inclusion_zones + self.exclusion_zones)
+        self.update()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Z and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            self.undo()
+        else:
+            super().keyPressEvent(event)
+
+    def _norm_to_widget(self, nx, ny):
+        pix = self.pixmap()
+        if pix is None:
+            return 0, 0
+        return int(nx * pix.width()) + self.offset_x, int(ny * pix.height()) + self.offset_y
+
+    def _hit_point(self, pos, radius=8):
+        """Return (zone_list, zone_idx, point_idx) if near a corner."""
+        for zones in (self.inclusion_zones, self.exclusion_zones):
+            for zi, z in enumerate(zones):
+                for pi, (nx, ny) in enumerate(z.get("points", [])):
+                    wx, wy = self._norm_to_widget(nx, ny)
+                    if abs(pos.x() - wx) <= radius and abs(pos.y() - wy) <= radius:
+                        return zones, zi, pi
+        return None
+
+    def _hit_edge(self, pos, threshold=10):
+        """Return (zone_list, zone_idx, insert_index, norm_point) if near an edge."""
+        pix = self.pixmap()
+        if pix is None:
+            return None
+        for zones in (self.inclusion_zones, self.exclusion_zones):
+            for zi, z in enumerate(zones):
+                pts = z.get("points", [])
+                if len(pts) < 2:
+                    continue
+                for i in range(len(pts)):
+                    a = pts[i]
+                    b = pts[(i + 1) % len(pts)]
+                    ax, ay = self._norm_to_widget(*a)
+                    bx, by = self._norm_to_widget(*b)
+                    # Distance from point to segment
+                    dx, dy = bx - ax, by - ay
+                    if dx == 0 and dy == 0:
+                        continue
+                    t = max(0, min(1, ((pos.x() - ax) * dx + (pos.y() - ay) * dy) / (dx * dx + dy * dy)))
+                    px, py = ax + t * dx, ay + t * dy
+                    if abs(pos.x() - px) <= threshold and abs(pos.y() - py) <= threshold:
+                        nx, ny = self.widget_to_normalized(pos.x(), pos.y())
+                        if nx is not None:
+                            return zones, zi, i + 1, (nx, ny)
+        return None
+
+    def _point_in_poly(self, pos, points):
+        """Ray-cast test in widget coordinates."""
+        if len(points) < 3:
+            return False
+        wpts = [self._norm_to_widget(nx, ny) for nx, ny in points]
+        x, y = pos.x(), pos.y()
+        inside = False
+        n = len(wpts)
+        j = n - 1
+        for i in range(n):
+            xi, yi = wpts[i]
+            xj, yj = wpts[j]
+            if ((yi > y) != (yj > y)) and (x < (xj - xi) * (y - yi) / (yj - yi + 1e-9) + xi):
+                inside = not inside
+            j = i
+        return inside
+
+    def _hit_shape(self, pos):
+        """Return (zone_list, zone_idx) if click is inside a polygon."""
+        for zones in (self.inclusion_zones, self.exclusion_zones):
+            for zi, z in enumerate(zones):
+                if self._point_in_poly(pos, z.get("points", [])):
+                    return zones, zi
+        return None
+
+    def _show_zone_menu(self, pos, shape, point_hit):
+        from PyQt6.QtWidgets import QMenu
+        menu = QMenu(self)
+        if point_hit:
+            zones, zi, pi = point_hit
+            act_del_pt = menu.addAction("Delete point")
+        else:
+            act_del_pt = None
+        if shape:
+            zones_s, zi_s = shape
+            act_del_shape = menu.addAction("Delete shape")
+        else:
+            act_del_shape = None
+        menu.addSeparator()
+        menu.addAction("Cancel")
+        chosen = menu.exec(self.mapToGlobal(pos))
+        if chosen is None:
+            return
+        if act_del_pt and chosen == act_del_pt:
+            self._push_undo()
+            pts = zones[zi]["points"]
+            if len(pts) > 3:
+                pts.pop(pi)
+            else:
+                # Too few points — remove the shape
+                zones.pop(zi)
+            self.zone_updated.emit(self.inclusion_zones + self.exclusion_zones)
+            self.update()
+        elif act_del_shape and chosen == act_del_shape:
+            self._push_undo()
+            zones_s.pop(zi_s)
+            self.zone_updated.emit(self.inclusion_zones + self.exclusion_zones)
+            self.update()
+
     def mousePressEvent(self, event):
         if not getattr(self, "_drawing_enabled", True):
             return
@@ -390,10 +562,46 @@ class ZoneCanvas(QLabel):
         if self.image is None:
             return
 
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.current_mode = "include"
-        elif event.button() == Qt.MouseButton.RightButton:
+        # Editing existing shapes takes priority
+        hit = self._hit_point(event.pos())
+        if hit and event.button() == Qt.MouseButton.LeftButton:
+            self._push_undo()
+            self._drag_point = hit
+            self._selected = (hit[0], hit[1])
+            return
+
+        edge = self._hit_edge(event.pos())
+        # Click on an edge adds a point (and starts dragging it)
+        if edge and event.button() == Qt.MouseButton.LeftButton:
+            zones, zi, insert_at, npt = edge
+            self._push_undo()
+            zones[zi]["points"].insert(insert_at, npt)
+            self._drag_point = (zones, zi, insert_at)
+            self._selected = (zones, zi)
+            self.update()
+            return
+
+        # Drag whole shape if clicking inside it
+        shape = self._hit_shape(event.pos())
+        if shape and event.button() == Qt.MouseButton.LeftButton:
+            zones, zi = shape
+            nx, ny = self.widget_to_normalized(event.pos().x(), event.pos().y())
+            if nx is not None:
+                self._push_undo()
+                self._drag_shape = (zones, zi, (nx, ny))
+                self._selected = (zones, zi)
+                return
+
+        if event.button() == Qt.MouseButton.RightButton:
+            # Context menu if over a shape; otherwise start exclusion draw
+            shape = self._hit_shape(event.pos())
+            pt = self._hit_point(event.pos())
+            if shape or pt:
+                self._show_zone_menu(event.pos(), shape, pt)
+                return
             self.current_mode = "exclude"
+        elif event.button() == Qt.MouseButton.LeftButton:
+            self.current_mode = "include"
         else:
             return
 
@@ -420,6 +628,22 @@ class ZoneCanvas(QLabel):
     def mouseMoveEvent(self, event):
         if not getattr(self, "_drawing_enabled", True):
             return
+        if self._drag_point:
+            zones, zi, pi = self._drag_point
+            nx, ny = self.widget_to_normalized(event.pos().x(), event.pos().y())
+            if nx is not None:
+                zones[zi]["points"][pi] = (nx, ny)
+                self.update()
+            return
+        if self._drag_shape:
+            zones, zi, (sx, sy) = self._drag_shape
+            nx, ny = self.widget_to_normalized(event.pos().x(), event.pos().y())
+            if nx is not None:
+                dx, dy = nx - sx, ny - sy
+                zones[zi]["points"] = [(px + dx, py + dy) for px, py in zones[zi]["points"]]
+                self._drag_shape = (zones, zi, (nx, ny))
+                self.update()
+            return
         if self.drawing and self.start_point:
             self.current_rect = (self.start_point, event.pos())
             self.update()
@@ -427,18 +651,28 @@ class ZoneCanvas(QLabel):
     def mouseReleaseEvent(self, event):
         if not getattr(self, "_drawing_enabled", True):
             return
+        # Always clear drag state first so the next click starts clean
+        if self._drag_point or self._drag_shape:
+            self._drag_point = None
+            self._drag_shape = None
+            self.zone_updated.emit(self.inclusion_zones + self.exclusion_zones)
+            self.update()
+            return
         if not self.drawing or not self.start_point or self.current_mode is None:
             return
 
         end = event.pos()
         nx1, ny1 = self.widget_to_normalized(self.start_point.x(), self.start_point.y())
         nx2, ny2 = self.widget_to_normalized(end.x(), end.y())
-        if nx1 is not None and nx2 is not None:
+        if nx1 is not None and nx2 is not None and abs(nx2 - nx1) > 0.005 and abs(ny2 - ny1) > 0.005:
+            self._push_undo()
             zone = {
-                "x1": min(nx1, nx2),
-                "y1": min(ny1, ny2),
-                "x2": max(nx1, nx2),
-                "y2": max(ny1, ny2),
+                "points": [
+                    (min(nx1, nx2), min(ny1, ny2)),
+                    (max(nx1, nx2), min(ny1, ny2)),
+                    (max(nx1, nx2), max(ny1, ny2)),
+                    (min(nx1, nx2), max(ny1, ny2)),
+                ]
             }
             if self.current_mode == "include":
                 self.inclusion_zones.append(zone)
@@ -465,12 +699,19 @@ class ZoneCanvas(QLabel):
             painter.setPen(pen)
             brush = QBrush(fill_color)
             painter.setBrush(brush)
+            from PyQt6.QtGui import QPolygon
             for z in zones:
-                wx1 = int(z["x1"] * pix.width()) + self.offset_x
-                wy1 = int(z["y1"] * pix.height()) + self.offset_y
-                wx2 = int(z["x2"] * pix.width()) + self.offset_x
-                wy2 = int(z["y2"] * pix.height()) + self.offset_y
-                painter.drawRect(min(wx1, wx2), min(wy1, wy2), abs(wx2 - wx1), abs(wy2 - wy1))
+                pts = z.get("points", [])
+                if len(pts) < 3:
+                    continue
+                poly = QPolygon([QPoint(*self._norm_to_widget(nx, ny)) for nx, ny in pts])
+                painter.drawPolygon(poly)
+                # Corner handles
+                painter.setBrush(QBrush(pen_color))
+                for nx, ny in pts:
+                    wx, wy = self._norm_to_widget(nx, ny)
+                    painter.drawEllipse(QPoint(wx, wy), 4, 4)
+                painter.setBrush(brush)
             painter.setBrush(Qt.BrushStyle.NoBrush)
 
         green_fill = QColor(0, 255, 0, 64)
@@ -566,12 +807,13 @@ class CameraScanWorker(QThread):
 
 class AnalysisWorker(QThread):
     progress = pyqtSignal(int, int)
+    cleanup_progress = pyqtSignal(int, int)
     log = pyqtSignal(str)
     finished = pyqtSignal()
     result_written = pyqtSignal(str)
     hit_count = pyqtSignal(int)
 
-    def __init__(self, videos, mode, zones, color, variance, output_csv, immich_config=None):
+    def __init__(self, videos, mode, zones, color, variance, output_csv, immich_config=None, motion_sensitivity=5):
         super().__init__()
         self.videos = videos
         self.mode = mode
@@ -579,6 +821,7 @@ class AnalysisWorker(QThread):
         self.exclusion_zones = zones.get("exclusion", []) if isinstance(zones, dict) else []
         self.color = color
         self.variance = variance
+        self.motion_sensitivity = max(1, min(10, int(motion_sensitivity)))
         self.output_csv = output_csv
         self.immich_config = immich_config or {}
         self._running = True
@@ -617,9 +860,8 @@ class AnalysisWorker(QThread):
             if hit:
                 results.append({"video": str(video_path), "hit": True, "mode": self.mode})
                 self.result_written.emit(str(video_path))
-                df = pd.DataFrame(results)
-                df.to_csv(self.output_csv, index=False)
-                # Immich integration
+                pd.DataFrame(results).to_csv(self.output_csv, index=False)
+                # Add to Immich immediately
                 if self._immich_client and self.immich_config.get("album_id"):
                     try:
                         asset_id = self._immich_client.search_asset_by_filename(Path(video_path).name)
@@ -627,38 +869,185 @@ class AnalysisWorker(QThread):
                             self._immich_client.add_assets_to_album(
                                 self.immich_config["album_id"], [asset_id]
                             )
+                            results[-1]["asset_id"] = asset_id
                             self.log.emit(f"Added to Immich album: {Path(video_path).name}")
                         else:
-                            self.log.emit(f"Immich: asset not found for {Path(video_path).name}")
+                            self.log.emit(f"Immich: asset not found for {Path(video_path).name}. Check the path mapping in Settings if paths differ.")
                     except Exception as e:
                         self.log.emit(f"Immich error: {e}")
+
+        # After the main pass, resolve overlaps and remove discarded clips from the album
+        if results and self._running:
+            self.log.emit("Resolving overlapping hits...")
+            self.cleanup_progress.emit(0, len(results))
+            kept_paths = set(str(v) for v in self._resolve_overlaps(results, model))
+            discarded = [r for r in results if r["video"] not in kept_paths]
+            self.log.emit(f"Kept {len(kept_paths)} of {len(results)} hits after overlap check")
+            if discarded and self._immich_client and self.immich_config.get("album_id"):
+                ids = [r["asset_id"] for r in discarded if r.get("asset_id")]
+                if ids:
+                    try:
+                        self._immich_client.remove_assets_from_album(
+                            self.immich_config["album_id"], ids
+                        )
+                        self.log.emit(f"Removed {len(ids)} overlapping clip(s) from Immich album")
+                    except Exception as e:
+                        self.log.emit(f"Immich remove error: {e}")
+                        if "albumAsset.delete" in str(e):
+                            self.log.emit("Add the albumAsset.delete permission to your Immich API key, then re-run to clean overlaps.")
+            results = [r for r in results if r["video"] in kept_paths]
+            pd.DataFrame(results).to_csv(self.output_csv, index=False)
 
         hit_count = sum(1 for r in results if r.get("hit"))
         self.hit_count.emit(hit_count)
         self.finished.emit()
 
+    def _resolve_overlaps(self, results, model):
+        """Group overlapping hits by camera. Keep a clip if its unique time has a hit.
+        If no unique portion has a hit, keep the longest clip in the group."""
+        from datetime import datetime
+        parsed = []
+        unparsed = []
+        for r in results:
+            info = parse_video_time_range(Path(r["video"]))
+            if info:
+                parsed.append((Path(r["video"]), info[0], info[1], info[2]))
+            else:
+                unparsed.append(Path(r["video"]))
+        # Group by camera, then cluster overlaps
+        from collections import defaultdict
+        by_cam = defaultdict(list)
+        for item in parsed:
+            by_cam[item[1]].append(item)
+        kept = list(unparsed)
+        # Build all clusters first so cleanup progress has a total
+        all_clusters = []
+        for cam, items in by_cam.items():
+            items.sort(key=lambda x: x[2])  # by start
+            clusters = []
+            for item in items:
+                if not clusters or item[2] > clusters[-1][-1][3]:
+                    clusters.append([item])
+                else:
+                    clusters[-1].append(item)
+            all_clusters.extend(clusters)
+        for ci, cluster in enumerate(all_clusters):
+            self.cleanup_progress.emit(ci + 1, max(1, len(all_clusters)))
+            if len(cluster) == 1:
+                kept.append(cluster[0][0])
+                continue
+            # Unique ranges and recheck
+            unique_hits = []
+            for v, c, start, end in cluster:
+                # Unique = parts not covered by any other clip in the cluster
+                others = [(s, e) for vv, cc, s, e in cluster if vv != v]
+                unique = self._subtract_ranges(start, end, others)
+                hit_unique = False
+                for us, ue in unique:
+                    if self._range_has_hit(v, us, ue, start, model):
+                        hit_unique = True
+                        break
+                unique_hits.append((v, start, end, hit_unique))
+            winners = [v for v, s, e, h in unique_hits if h]
+            if winners:
+                kept.extend(winners)
+                dropped = [v.name for v, s, e, h in unique_hits if not h]
+                if dropped:
+                    self.log.emit(f"Dropped (unique portion had no hit): {', '.join(dropped)}")
+            else:
+                # Neither unique portion hit — keep the longest
+                longest = max(cluster, key=lambda x: (x[3] - x[2]).total_seconds())
+                kept.append(longest[0])
+                self.log.emit(f"Unique portions had no hit; kept longest: {longest[0].name}")
+        return kept
+
+    def _subtract_ranges(self, start, end, others):
+        """Return sub-ranges of [start, end] not covered by others."""
+        segs = [(start, end)]
+        for os_, oe in others:
+            new_segs = []
+            for s, e in segs:
+                if oe <= s or os_ >= e:
+                    new_segs.append((s, e))
+                else:
+                    if s < os_:
+                        new_segs.append((s, os_))
+                    if e > oe:
+                        new_segs.append((oe, e))
+            segs = [(s, e) for s, e in new_segs if e > s]
+        return segs
+
+    def _range_has_hit(self, path, range_start, range_end, clip_start, model):
+        """Seek to the unique range and run detection only there."""
+        cap = cv2.VideoCapture(str(path))
+        if not cap.isOpened():
+            return False
+        fps = cap.get(cv2.CAP_PROP_FPS) or 15
+        offset = (range_start - clip_start).total_seconds()
+        duration = (range_end - range_start).total_seconds()
+        if duration <= 0:
+            cap.release()
+            return False
+        cap.set(cv2.CAP_PROP_POS_MSEC, max(0, offset * 1000))
+        frame_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        frame_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        roi_mask = self._build_roi_mask(frame_w, frame_h)
+        prev_gray = None
+        frames_to_check = max(1, int(duration * fps / PROCESS_EVERY_N_FRAMES))
+        hit = False
+        for _ in range(frames_to_check * 2):  # small buffer
+            ret, frame = cap.read()
+            if not ret:
+                break
+            # Stop if we've passed the unique range
+            pos_sec = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0
+            if pos_sec > offset + duration + 0.5:
+                break
+            if self.mode == 0:
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                gray = cv2.GaussianBlur(gray, (21, 21), 0)
+                if prev_gray is not None:
+                    diff = cv2.absdiff(prev_gray, gray)
+                    _, thresh = cv2.threshold(diff, 40, 255, cv2.THRESH_BINARY)
+                    thresh = cv2.bitwise_and(thresh, thresh, mask=roi_mask)
+                    if np.count_nonzero(thresh) > 1000:
+                        hit = True
+                        break
+                prev_gray = gray
+            elif self.mode in (2, 3) and model is not None:
+                res = model(frame, classes=[0, 2], conf=0.4, verbose=False)
+                if res and len(res[0].boxes) > 0:
+                    for box in res[0].boxes.xyxy.cpu().numpy():
+                        cx = int((box[0] + box[2]) / 2)
+                        cy = int((box[1] + box[3]) / 2)
+                        if 0 <= cy < frame_h and 0 <= cx < frame_w and roi_mask[cy, cx] > 0:
+                            hit = True
+                            break
+                if hit:
+                    break
+        cap.release()
+        return hit
+
     def _build_roi_mask(self, frame_w, frame_h):
         mask = np.zeros((frame_h, frame_w), dtype=np.uint8)
+
+        def fill_poly(zones, value):
+            for z in zones:
+                pts = z.get("points", [])
+                if len(pts) < 3:
+                    # Legacy rectangle support
+                    if "x1" in z:
+                        pts = [(z["x1"], z["y1"]), (z["x2"], z["y1"]), (z["x2"], z["y2"]), (z["x1"], z["y2"])]
+                    else:
+                        continue
+                arr = np.array([[int(nx * frame_w), int(ny * frame_h)] for nx, ny in pts], dtype=np.int32)
+                cv2.fillPoly(mask, [arr], value)
 
         if not self.inclusion_zones:
             mask[:] = 255
         else:
-            for z in self.inclusion_zones:
-                x1 = max(0, int(z["x1"] * frame_w))
-                y1 = max(0, int(z["y1"] * frame_h))
-                x2 = min(frame_w, int(z["x2"] * frame_w))
-                y2 = min(frame_h, int(z["y2"] * frame_h))
-                if x2 > x1 and y2 > y1:
-                    mask[y1:y2, x1:x2] = 255
-
-        for z in self.exclusion_zones:
-            x1 = max(0, int(z["x1"] * frame_w))
-            y1 = max(0, int(z["y1"] * frame_h))
-            x2 = min(frame_w, int(z["x2"] * frame_w))
-            y2 = min(frame_h, int(z["y2"] * frame_h))
-            if x2 > x1 and y2 > y1:
-                mask[y1:y2, x1:x2] = 0
-
+            fill_poly(self.inclusion_zones, 255)
+        fill_poly(self.exclusion_zones, 0)
         return mask
 
     def analyze_video(self, path, model):
@@ -701,14 +1090,19 @@ class AnalysisWorker(QThread):
                 gray = cv2.GaussianBlur(gray, (21, 21), 0)
                 if prev_gray is not None and prev_gray.shape == gray.shape:
                     diff = cv2.absdiff(prev_gray, gray)
-                    # Higher threshold to ignore compression noise / lighting flicker
-                    _, thresh = cv2.threshold(diff, 40, 255, cv2.THRESH_BINARY)
+                    # Map sensitivity 1 (strict) .. 10 (sensitive) to threshold and area
+                    # 5 is roughly the previous default
+                    sens = self.motion_sensitivity
+                    diff_thresh = int(70 - (sens - 1) * 5)          # 70 down to 25
+                    area_factor = 0.006 - (sens - 1) * 0.0005       # 0.6% down to 0.15%
+                    _, thresh = cv2.threshold(diff, max(15, diff_thresh), 255, cv2.THRESH_BINARY)
                     thresh = cv2.bitwise_and(thresh, thresh, mask=roi_mask)
                     # Remove small noise blobs
                     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
                     thresh = cv2.morphologyEx(thresh, cv2.MORPH_OPEN, kernel)
-                    # Require a meaningful area (scales lightly with resolution)
-                    min_area = max(2500, int(frame_w * frame_h * 0.002))
+                    # Require a meaningful area relative to the search zone, not the full frame
+                    zone_pixels = max(1, np.count_nonzero(roi_mask))
+                    min_area = max(500, int(zone_pixels * max(0.01, area_factor * 2)))
                     changed = np.count_nonzero(thresh)
                     if changed > min_area:
                         motion_streak = getattr(self, "_motion_streak", 0) + 1
@@ -748,6 +1142,61 @@ class AnalysisWorker(QThread):
         cap.release()
         return hit
 
+class CollapsibleSection(QWidget):
+    """Header with a caret that expands/collapses its content."""
+    def __init__(self, title: str, parent=None, start_open=True):
+        super().__init__(parent)
+        self._open = start_open
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        self.header = QPushButton()
+        self.header.setCheckable(False)
+        self.header.setFlat(True)
+        self.header.setStyleSheet(
+            "QPushButton { text-align: left; padding: 6px 8px; font-weight: bold; "
+            "border: none; background: transparent; }"
+            "QPushButton:hover { background: rgba(255,255,255,0.06); }"
+        )
+        self.header.clicked.connect(self.toggle)
+        layout.addWidget(self.header)
+
+        self.content = QWidget()
+        self.content_layout = QVBoxLayout(self.content)
+        self.content_layout.setContentsMargins(8, 4, 8, 8)
+        layout.addWidget(self.content)
+
+        self.set_title(title)
+        self.content.setVisible(start_open)
+
+    def set_title(self, title: str):
+        caret = "▼" if self._open else "▶"
+        self.header.setText(f"{caret}  {title}")
+
+    def toggle(self):
+        self._open = not self._open
+        self.content.setVisible(self._open)
+        # When collapsed, ignore the content's minimum size so the window can shrink
+        if self._open:
+            self.content.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        else:
+            self.content.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        self.set_title(self.header.text().split("  ", 1)[-1])
+        # Ask the top-level window to shrink/grow to fit in both directions
+        win = self.window()
+        if win is not None:
+            win.layout().activate()
+            def _fit():
+                # Resize to content but don't force a new minimum that jumps the window
+                win.adjustSize()
+            QTimer.singleShot(0, _fit)
+
+    def set_open(self, open_: bool):
+        if self._open != open_:
+            self.toggle()
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -766,6 +1215,7 @@ class MainWindow(QMainWindow):
             self.setWindowIcon(QIcon(str(APP_ICON)))
 
         self.zones = {"inclusion": [], "exclusion": []}
+        self._camera_zones = {}  # camera name -> {"inclusion": [...], "exclusion": [...]}
         self.selected_faces = []
         self.selected_cars = []
         self.discovered_cameras = []
@@ -778,6 +1228,7 @@ class MainWindow(QMainWindow):
         central = QWidget()
         self.setCentralWidget(central)
         layout = QVBoxLayout(central)
+        layout.setSizeConstraint(QVBoxLayout.SizeConstraint.SetMinimumSize)
 
         # Header with logo and About button
         header = QHBoxLayout()
@@ -873,6 +1324,7 @@ class MainWindow(QMainWindow):
         start_row = QHBoxLayout()
         start_row.addWidget(QLabel("Start:"))
         self.start_date = QDateEdit(today.addDays(-7))
+        self.start_date.setToolTip("Default is the last 7 days. Change this if you need an older range.")
         self.start_date.setCalendarPopup(True)
         self.start_date.setDisplayFormat("yyyy-MM-dd (ddd)")
         start_row.addWidget(self.start_date)
@@ -887,6 +1339,41 @@ class MainWindow(QMainWindow):
         date_layout.addLayout(end_row)
 
         right_of_left.addLayout(date_layout)
+
+        # Motion sensitivity (only visible for Motion in Zone)
+        self.motion_group = QGroupBox("Motion Sensitivity")
+        self.motion_group.setMinimumHeight(70)
+        motion_outer = QVBoxLayout()
+        motion_layout = QHBoxLayout()
+        motion_layout.addWidget(QLabel("Low"))
+        # Slider + default marker stacked so the marker sits under the track
+        slider_col = QVBoxLayout()
+        slider_col.setSpacing(0)
+        self.motion_slider = QSlider(Qt.Orientation.Horizontal)
+        self.motion_slider.setRange(1, 10)
+        self.motion_slider.setValue(5)
+        self.motion_slider.setTickPosition(QSlider.TickPosition.TicksBelow)
+        self.motion_slider.setTickInterval(1)
+        slider_col.addWidget(self.motion_slider)
+        # Marker under the default value (5 of 1-10 is at 4/9 ≈ 44% of the track)
+        marker_row = QHBoxLayout()
+        marker_row.setContentsMargins(6, 0, 6, 0)  # match slider groove inset
+        marker_row.addStretch(4)
+        default_mark = QLabel("▲")
+        default_mark.setStyleSheet("color: #50C8C7; font-size: 10px;")
+        default_mark.setToolTip("Default (5)")
+        marker_row.addWidget(default_mark)
+        marker_row.addStretch(5)
+        slider_col.addLayout(marker_row)
+        motion_layout.addLayout(slider_col)
+        motion_layout.addWidget(QLabel("High"))
+        self.motion_value = QLabel("5")
+        self.motion_slider.valueChanged.connect(lambda v: self.motion_value.setText(str(v)))
+        motion_layout.addWidget(self.motion_value)
+        motion_outer.addLayout(motion_layout)
+        self.motion_group.setLayout(motion_outer)
+        self.motion_group.setVisible(True)  # default mode is Motion
+        right_of_left.addWidget(self.motion_group)
 
         self.start_date.dateChanged.connect(self.on_start_date_changed)
         self.end_date.dateChanged.connect(self.on_end_date_changed)
@@ -977,41 +1464,76 @@ class MainWindow(QMainWindow):
         self.color_group.setLayout(color_layout)
         layout.addWidget(self.color_group)
 
+        # Collapsible drawing zone (caret header)
+        self.canvas_group = CollapsibleSection("Drawing Zone", start_open=True)
         self.canvas = ZoneCanvas()
         self.canvas.zone_updated.connect(self.on_zones_updated)
         self.canvas.color_picked.connect(self.on_color_picked)
-        layout.addWidget(self.canvas)
+        self.canvas_group.content_layout.addWidget(self.canvas)
 
-        # Zone controls below the canvas
         ref_layout = QHBoxLayout()
         self.ref_btn = QPushButton("Select Reference Video")
         self.ref_btn.clicked.connect(self.select_reference)
         ref_layout.addWidget(self.ref_btn)
         self.clear_zones_btn = QPushButton("Clear Zones")
-        self.clear_zones_btn.clicked.connect(lambda: self.canvas.clear_zones())
+        self.clear_zones_btn.clicked.connect(self.clear_current_zones)
         ref_layout.addWidget(self.clear_zones_btn)
+        self.undo_btn = QPushButton("Undo")
+        self.undo_btn.setMaximumWidth(70)
+        self.undo_btn.clicked.connect(lambda: self.canvas.undo())
+        ref_layout.addWidget(self.undo_btn)
+        self.redo_btn = QPushButton("Redo")
+        self.redo_btn.setMaximumWidth(70)
+        self.redo_btn.clicked.connect(lambda: self.canvas.redo())
+        ref_layout.addWidget(self.redo_btn)
         self.accept_zones_btn = QPushButton("Accept Zones")
         self.accept_zones_btn.clicked.connect(self.accept_zones)
         ref_layout.addWidget(self.accept_zones_btn)
-        layout.addLayout(ref_layout)
+        self.canvas_group.content_layout.addLayout(ref_layout)
 
-        zone_help = QLabel("Left-click/drag = green inclusion zone   |   Right-click/drag = red exclusion zone")
+        zone_help = QLabel("Left-drag = inclusion  |  Right-drag = exclusion  |  Drag inside to move  |  Drag corners  |  Click edge to add point  |  Right-click shape for menu  |  Ctrl+Z undo")
         zone_help.setStyleSheet("color: #aaa; font-size: 11px;")
-        layout.addWidget(zone_help)
+        self.canvas_group.content_layout.addWidget(zone_help)
+        layout.addWidget(self.canvas_group)
 
-        gallery_group = QGroupBox("Extracted Faces / Cars (select to search for)")
-        gallery_layout = QVBoxLayout()
+        # Status row aligned with the zone help line
+        status_row = QHBoxLayout()
+        self.status = QLabel("Ready")
+        status_row.addWidget(self.status)
+        self.spinner = QLabel("")
+        self.spinner.setFixedWidth(24)
+        self.spinner.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        status_row.addWidget(self.spinner)
+        status_row.addStretch()
+        layout.addLayout(status_row)
+        self._spinner_frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+        self._spinner_idx = 0
+        self._spinner_timer = QTimer()
+        self._spinner_timer.timeout.connect(self._spin)
+        self._spinner_active = False
+
+        # Processed / remaining counts under the status
+        counts_row = QHBoxLayout()
+        self.processed_label = QLabel("Processed: 0")
+        self.remaining_label = QLabel("Remaining: 0")
+        counts_row.addWidget(self.processed_label)
+        counts_row.addWidget(self.remaining_label)
+        counts_row.addStretch()
+        layout.addLayout(counts_row)
+        self.step_label = QLabel("Step: idle")
+        layout.addWidget(self.step_label)
+
+        # Collapsible extracted faces / cars (caret header)
+        self.gallery_group = CollapsibleSection("Extracted Faces / Cars (select to search for)", start_open=False)
         self.gallery = QListWidget()
         self.gallery.setViewMode(QListWidget.ViewMode.IconMode)
         self.gallery.setIconSize(self.gallery.sizeHint())
         self.gallery.setSelectionMode(QListWidget.SelectionMode.MultiSelection)
-        gallery_layout.addWidget(self.gallery)
+        self.gallery_group.content_layout.addWidget(self.gallery)
         self.extract_btn = QPushButton("Extract from Reference")
         self.extract_btn.clicked.connect(self.extract_references)
-        gallery_layout.addWidget(self.extract_btn)
-        gallery_group.setLayout(gallery_layout)
-        layout.addWidget(gallery_group)
-        self.gallery_group = gallery_group
+        self.gallery_group.content_layout.addWidget(self.extract_btn)
+        layout.addWidget(self.gallery_group)
 
         run_layout = QHBoxLayout()
         self.run_btn = QPushButton("Start Analysis")
@@ -1021,19 +1543,10 @@ class MainWindow(QMainWindow):
         run_layout.addWidget(self.run_btn)
         self.progress = QProgressBar()
         run_layout.addWidget(self.progress)
-        self.status = QLabel("Ready")
-        run_layout.addWidget(self.status)
-        # Spinner
-        self.spinner = QLabel("")
-        self.spinner.setFixedWidth(24)
-        self.spinner.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        run_layout.addWidget(self.spinner)
-        self._spinner_frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
-        self._spinner_idx = 0
-        self._spinner_timer = QTimer()
-        self._spinner_timer.timeout.connect(self._spin)
-        self._spinner_active = False
         layout.addLayout(run_layout)
+        self.cleanup_progress = QProgressBar()
+        self.cleanup_progress.setVisible(False)
+        layout.addWidget(self.cleanup_progress)
 
         self.log = QTextEdit()
         self.log.setReadOnly(True)
@@ -1051,12 +1564,21 @@ class MainWindow(QMainWindow):
         self.log.append = _logging_append
         # Show where logs are going
         self.log.append(f"Log file: {self.log_file_path}")
+        self.log.append("Zones are kept for this session only, per highlighted camera. Analysis uses the checked cameras.")
 
         self.current_frame = None
         self.reference_path = None
 
         self.mode_group.idClicked.connect(self.update_mode_visibility)
         self.update_mode_visibility()
+        # Global undo shortcut
+        from PyQt6.QtGui import QShortcut, QKeySequence
+        self._undo_shortcut = QShortcut(QKeySequence("Ctrl+Z"), self)
+        self._undo_shortcut.activated.connect(self.canvas.undo)
+        self._redo_shortcut = QShortcut(QKeySequence("Ctrl+Y"), self)
+        self._redo_shortcut.activated.connect(self.canvas.redo)
+        self._redo_shortcut2 = QShortcut(QKeySequence("Ctrl+Shift+Z"), self)
+        self._redo_shortcut2.activated.connect(self.canvas.redo)
 
     def closest_color_name(self, bgr):
         b, g, r = [int(c) for c in bgr]
@@ -1111,6 +1633,7 @@ class MainWindow(QMainWindow):
         key_edit = QLineEdit(settings.get("immich_api_key", ""))
         key_edit.setEchoMode(QLineEdit.EchoMode.Password)
         key_edit.setPlaceholderText("API key")
+        key_edit.setToolTip("Needs: album.read, album.create, albumAsset.add, albumAsset.delete, asset.read")
         form.addRow("Immich API Key:", key_edit)
 
         test_btn = QPushButton("Test Connection")
@@ -1146,6 +1669,38 @@ class MainWindow(QMainWindow):
         about_label.setWordWrap(True)
         form.addRow(about_label)
 
+        clear_btn = QPushButton("Clear local log files")
+        clear_btn.setToolTip("Delete ArcLens CSV logs and the rotating app log files in the logs folder")
+        def _clear_logs():
+            reply = QMessageBox.question(
+                dlg, "Clear logs",
+                "Delete local ArcLens CSV logs and the app log files in the logs folder?\n\n"
+                "This does not change the Immich album.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+            removed = 0
+            for pattern in ("ArcLens_immich_log_*.csv", "ArcLens_*.csv"):
+                for f in Path.cwd().glob(pattern):
+                    try:
+                        f.unlink()
+                        removed += 1
+                    except Exception:
+                        pass
+            log_dir = Path("logs")
+            if log_dir.exists():
+                for f in log_dir.glob("arclens_*.log"):
+                    try:
+                        f.unlink()
+                        removed += 1
+                    except Exception:
+                        pass
+            QMessageBox.information(dlg, "Clear logs", f"Removed {removed} file(s).")
+            self.log.append(f"Cleared {removed} local log file(s).")
+        clear_btn.clicked.connect(_clear_logs)
+        form.addRow("", clear_btn)
+
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(dlg.accept)
         buttons.rejected.connect(dlg.reject)
@@ -1161,6 +1716,7 @@ class MainWindow(QMainWindow):
                 "default_root_path": root_edit.text().strip() or str(DEFAULT_ROOT),
             }
             save_settings(new_settings)
+            QMessageBox.information(self, "Settings", "Settings saved.")
             # Update main window
             self.output_combo.setCurrentIndex(0 if new_settings["output_mode"] == "csv" else 1)
             self.root_input.setText(new_settings["default_root_path"])
@@ -1328,8 +1884,18 @@ class MainWindow(QMainWindow):
 
     def update_mode_visibility(self):
         mode = self.mode_group.checkedId()
+        self.motion_group.setVisible(mode == 0)
         self.color_group.setVisible(mode in (1, 3))
         self.gallery_group.setVisible(mode in (2, 3))
+        if mode in (2, 3) and not self.gallery_group._open:
+            pass  # stay collapsed until user opens or extract runs
+        # Collapse unused space so the window shrinks cleanly
+        for w in (self.motion_group, self.color_group, self.gallery_group):
+            if w.isVisible():
+                w.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+            else:
+                w.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        self.layout().activate()
 
     def select_root(self):
         path = QFileDialog.getExistingDirectory(self, "Select Root Folder", self.root_input.text())
@@ -1480,15 +2046,21 @@ class MainWindow(QMainWindow):
         self.reference_path = Path(path) if path else None
         self.current_frame = frame
         self.canvas.set_frame(frame)
-        self.canvas.clear_zones()
-        self.zones = {"inclusion": [], "exclusion": []}
+        # Restore this camera's saved zones (or none)
+        saved = self._camera_zones.get(camera, {"inclusion": [], "exclusion": []}) if camera else {"inclusion": [], "exclusion": []}
+        self.canvas.inclusion_zones = [dict(z) for z in saved.get("inclusion", [])]
+        self.canvas.exclusion_zones = [dict(z) for z in saved.get("exclusion", [])]
+        self.zones = {"inclusion": list(self.canvas.inclusion_zones), "exclusion": list(self.canvas.exclusion_zones)}
+        self.canvas.update()
         self.dropper_btn.setEnabled(True)
         self.sample_btn.setEnabled(True)
         self.status.setText("Ready")
         self.show_spinner(False)
         src = " (cached)" if from_cache else ""
         cam_note = f" for {camera}" if camera else ""
-        self.log.append(f"Loaded reference{src}{cam_note}: {Path(path).name if path else 'cached'}")
+        n_inc = len(self.zones["inclusion"])
+        n_exc = len(self.zones["exclusion"])
+        self.log.append(f"Loaded reference{src}{cam_note}: {Path(path).name if path else 'cached'} ({n_inc} inclusion, {n_exc} exclusion)")
 
     def _current_camera_name(self) -> str | None:
         """Return the currently highlighted camera in the list, or None."""
@@ -1503,7 +2075,16 @@ class MainWindow(QMainWindow):
         return None
 
     def _on_camera_selection_changed(self, current=None, previous=None):
-        """When a camera is highlighted, load its cached frame if available."""
+        """When a camera is highlighted, save previous zones and load the new camera's frame/zones."""
+        # Save zones for the camera we are leaving
+        if previous is not None:
+            prev_name = previous.text()
+            current_z = self.canvas.get_all_zones()
+            if current_z.get("inclusion") or current_z.get("exclusion"):
+                self._camera_zones[prev_name] = {
+                    "inclusion": [dict(z) for z in current_z["inclusion"]],
+                    "exclusion": [dict(z) for z in current_z["exclusion"]],
+                }
         camera = current.text() if current else self._current_camera_name()
         if not camera:
             return
@@ -1577,6 +2158,7 @@ class MainWindow(QMainWindow):
         self.status.setText("Scanning for cameras...")
         self.show_spinner(True)
         self.log.append("Scanning for cameras in background (date-aware)...")
+        self.log.append("Large or network folders can take several minutes.")
 
         self.scan_worker = CameraScanWorker(root, start_dt, end_dt)
         self.scan_worker.finished.connect(self.on_scan_finished)
@@ -1599,10 +2181,37 @@ class MainWindow(QMainWindow):
         self.show_spinner(False)
         self.update_run_button_state()
 
+    def _update_zone_status(self):
+        cam = self._current_camera_name() or "no camera"
+        inc = len(self.canvas.inclusion_zones)
+        exc = len(self.canvas.exclusion_zones)
+        accepted = bool(self.zones.get("inclusion") or self.zones.get("exclusion"))
+        state = "accepted" if accepted else "not accepted"
+        self.status.setText(f"{cam}: {inc} inclusion, {exc} exclusion ({state})")
+
     def on_zones_updated(self, zones):
         inc = len(self.canvas.inclusion_zones)
         exc = len(self.canvas.exclusion_zones)
         self.log.append(f"Zones updated: {inc} inclusion, {exc} exclusion")
+        self._update_zone_status()
+
+    def clear_current_zones(self):
+        reply = QMessageBox.question(
+            self, "Clear Zones",
+            "Clear all zones for the current camera? This cannot be undone except with Undo.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        self.canvas.clear_zones()
+        self.zones = {"inclusion": [], "exclusion": []}
+        camera = self._current_camera_name()
+        if camera and camera in self._camera_zones:
+            del self._camera_zones[camera]
+            self.log.append(f"Cleared zones for {camera}")
+        else:
+            self.log.append("Zones cleared")
+        self._update_zone_status()
 
     def accept_zones(self):
         all_z = self.canvas.get_all_zones()
@@ -1610,11 +2219,17 @@ class MainWindow(QMainWindow):
             self.log.append("No zones drawn yet.")
             return
         self.zones = all_z
-        self.log.append(f"Accepted zones — inclusion: {len(all_z['inclusion'])}, exclusion: {len(all_z['exclusion'])}")
-        for i, z in enumerate(all_z["inclusion"]):
-            self.log.append(f"  Inclusion {i+1}: {z}")
-        for i, z in enumerate(all_z["exclusion"]):
-            self.log.append(f"  Exclusion {i+1}: {z}")
+        camera = self._current_camera_name()
+        if camera:
+            self._camera_zones[camera] = {
+                "inclusion": [dict(z) for z in all_z["inclusion"]],
+                "exclusion": [dict(z) for z in all_z["exclusion"]],
+            }
+            self.log.append(f"Saved zones for {camera}")
+        cam = camera or "no camera selected"
+        self.log.append(f"Accepted zones for {cam} — inclusion: {len(all_z['inclusion'])}, exclusion: {len(all_z['exclusion'])}")
+        self._update_zone_status()
+        self.status.setText(f"Zones ready for {cam}")
 
     def extract_references(self):
         if self.mode_group.checkedId() not in (2, 3):
@@ -1642,6 +2257,8 @@ class MainWindow(QMainWindow):
                 item.setData(Qt.ItemDataRole.UserRole, crop)
                 self.gallery.addItem(item)
         self.log.append(f"Extracted {self.gallery.count()} items")
+        if self.gallery.count() > 0:
+            self.gallery_group.set_open(True)
 
     def on_run_or_abort(self):
         if self._analyzing:
@@ -1653,6 +2270,10 @@ class MainWindow(QMainWindow):
         if hasattr(self, "worker") and self.worker is not None:
             self.worker.stop()
             self.log.append("Abort requested...")
+        done = self.progress.value()
+        total = self.progress.maximum()
+        flagged = getattr(self, "_last_hit_count", 0)
+        self.log.append(f"Stopped at {done} of {total}. {flagged} video(s) flagged so far. Partial results were kept.")
         self.run_btn.setText("Start Analysis")
         self._analyzing = False
         self.show_spinner(False)
@@ -1703,14 +2324,18 @@ class MainWindow(QMainWindow):
             output_csv = Path(path)
         else:
             # Immich mode: still write a local CSV as a silent fallback log
-            output_csv = Path.cwd() / f"ArcLens_immich_log_{start.strftime('%Y-%m-%d')}.csv"
+            mode_names = {0: "motion", 1: "color", 2: "person", 3: "person_color"}
+            mode_tag = mode_names.get(self.mode_group.checkedId(), "mode")
+            output_csv = Path.cwd() / f"ArcLens_immich_log_{start.strftime('%Y-%m-%d')}_to_{end.strftime('%Y-%m-%d')}_{mode_tag}.csv"
+            self.log.append(f"Immich mode: local log CSV is {output_csv.name}")
+            self.log.append("This file is reused only when the start date, end date, and detection mode match. A different range or mode uses a different file.")
             if not self.immich_album_id:
-                self.log.append("Select an Immich album first.")
+                QMessageBox.warning(self, "Immich", "Select an Immich album first (click Choose...).")
                 return
 
         video_exts = {".mp4", ".mkv", ".avi", ".mov", ".ts", ".m4v", ".wmv"}
         videos = []
-        self.log.append(f"Scanning {root} for selected cameras...")
+        self.log.append(f"Scanning {root} for videos from the selected cameras...")
         QApplication.processEvents()
 
         def collect(current):
@@ -1735,18 +2360,45 @@ class MainWindow(QMainWindow):
         collect(root)
 
         self.log.append(f"Found {len(videos)} videos.")
+        self.log.append(f"Date range: {start_dt.date()} to {end_dt.date()} (inclusive)")
+        # Per-day counts so missing days are obvious
+        from collections import Counter
+        day_counts = Counter()
+        for v in videos:
+            d = parse_date_from_string(str(v))
+            if d:
+                day_counts[d.date()] += 1
+        if day_counts:
+            days = sorted(day_counts)
+            self.log.append(f"Videos span {days[0]} to {days[-1]}")
+            for d in days:
+                self.log.append(f"  {d}: {day_counts[d]} video(s)")
         videos = filter_contained_videos(videos, self.log.append)
         self.log.append(f"{len(videos)} videos after removing contained clips.")
         if not videos:
             return
 
         already_done = set()
+        # Immich mode: skip clips already in the selected album
+        if self.output_combo.currentIndex() == 1 and self.immich_album_id:
+            settings = load_settings()
+            try:
+                client = ImmichClient(settings.get("immich_url", ""), settings.get("immich_api_key", ""))
+                in_album = client.album_filenames(self.immich_album_id)
+                if in_album:
+                    for v in videos:
+                        if v.name in in_album:
+                            already_done.add(str(v))
+                    self.log.append(f"Immich album already has {len(in_album)} asset(s); skipping {sum(1 for v in videos if v.name in in_album)} matching video(s).")
+            except Exception as e:
+                self.log.append(f"Could not read Immich album contents: {e}")
         if output_csv.exists():
             try:
                 existing = pd.read_csv(output_csv)
                 if "video" in existing.columns:
                     already_done = set(existing["video"].astype(str))
-                self.log.append(f"Resuming: skipping {len(already_done)} already processed")
+                self.log.append(f"Resuming: skipping {len(already_done)} already processed from the existing output file.")
+                self.log.append("To start fresh, choose a new CSV or a different Immich album.")
             except Exception as e:
                 self.log.append(f"Could not read existing CSV: {e}")
 
@@ -1757,7 +2409,29 @@ class MainWindow(QMainWindow):
             return
 
         mode = self.mode_group.checkedId()
+        # If the user drew zones but forgot to Accept, use the current canvas zones
+        if not self.zones.get("inclusion") and not self.zones.get("exclusion"):
+            current = self.canvas.get_all_zones()
+            if current.get("inclusion") or current.get("exclusion"):
+                self.zones = current
+                self.log.append("Using current canvas zones (Accept was not clicked)")
         zones = self.zones
+        # Log zone bounds so false positives can be diagnosed
+        for z in zones.get("inclusion", []):
+            n = len(z.get("points", []))
+            self.log.append(f"Inclusion zone: {n} points")
+        if mode == 0 and not zones.get("inclusion"):
+            reply = QMessageBox.question(
+                self, "No Inclusion Zone",
+                "No inclusion zone is set for the current camera.\n\n"
+                "Motion will be searched on the FULL FRAME.\n\n"
+                "Continue?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                self.log.append("Analysis cancelled — no inclusion zone.")
+                return
+            self.log.append("Warning: no inclusion zone — searching the full frame")
         self.progress.setMaximum(len(videos))
         self.progress.setValue(0)
         self.run_btn.setText("Abort")
@@ -1774,19 +2448,47 @@ class MainWindow(QMainWindow):
         immich_config = {}
         if self.output_combo.currentIndex() == 1 and self.immich_album_id:
             settings = load_settings()
+            if not settings.get("path_map_arclens") or not settings.get("path_map_immich"):
+                self.log.append("Note: Immich path mapping is not set. Asset lookup may fail if paths differ.")
+            try:
+                client = ImmichClient(settings.get("immich_url", ""), settings.get("immich_api_key", ""))
+                albums = client.list_albums()
+                if not any(a.get("id") == self.immich_album_id for a in albums):
+                    QMessageBox.warning(self, "Immich", "The selected album was not found. Choose it again.")
+                    return
+            except Exception as e:
+                QMessageBox.warning(self, "Immich", f"Could not reach Immich before starting: {e}")
+                return
+            settings = load_settings()
             immich_config = {
                 "enabled": True,
                 "url": settings.get("immich_url", ""),
                 "api_key": settings.get("immich_api_key", ""),
                 "album_id": self.immich_album_id,
             }
-        self.worker = AnalysisWorker(videos, mode, zones, self.selected_color, self.color_variance, output_csv, immich_config)
-        self.worker.progress.connect(lambda cur, tot: self.progress.setValue(cur))
+        self.worker = AnalysisWorker(videos, mode, zones, self.selected_color, self.color_variance, output_csv, immich_config, self.motion_slider.value())
+        self.worker.progress.connect(self.on_analysis_progress)
+        self.worker.cleanup_progress.connect(self.on_cleanup_progress)
         self.worker.log.connect(self.log.append)
         self.worker.result_written.connect(lambda v: self.log.append(f"Hit: {Path(v).name}"))
         self.worker.hit_count.connect(self.on_hit_count)
         self.worker.finished.connect(self.on_analysis_finished)
         self.worker.start()
+
+    def on_analysis_progress(self, current, total):
+        self.progress.setMaximum(total)
+        self.progress.setValue(current)
+        self.processed_label.setText(f"Processed: {current}")
+        self.remaining_label.setText(f"Remaining: {max(0, total - current)}")
+        self.status.setText(f"Analyzing {current}/{total}")
+        self.step_label.setText("Step 1 of 2: Analyzing")
+
+    def on_cleanup_progress(self, current, total):
+        self.cleanup_progress.setVisible(True)
+        self.cleanup_progress.setMaximum(max(1, total))
+        self.cleanup_progress.setValue(current)
+        self.status.setText(f"Cleanup {current}/{total}")
+        self.step_label.setText("Step 2 of 2: Cleanup")
 
     def on_hit_count(self, count):
         self._last_hit_count = count
@@ -1800,7 +2502,12 @@ class MainWindow(QMainWindow):
         self.set_controls_enabled(True)
         self.canvas.set_drawing_enabled(True)
         count = getattr(self, "_last_hit_count", 0)
-        self.log.append(f"Analysis complete. {count} video(s) flagged.")
+        total = self.progress.maximum()
+        self.log.append(f"Analysis complete. Processed {total} video(s). {count} flagged.")
+        if self.output_combo.currentIndex() == 1:
+            self.log.append(f"Immich album: {self.immich_album_name or 'selected album'}")
+        else:
+            self.log.append("Results written to the CSV you chose.")
         self.progress.setValue(self.progress.maximum())
 
 def _excepthook(exc_type, exc_value, exc_tb):
