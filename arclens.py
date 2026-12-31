@@ -29,7 +29,7 @@ from PyQt6.QtCore import Qt, QDate, QThread, pyqtSignal, QPoint, QTimer
 from PyQt6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QIcon, QBrush
 
 # ====================== CONFIG ======================
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.3"
 DEFAULT_ROOT = Path("/mnt/cameras")
 ZONES_FILE = Path("motion_zones.json")
 SETTINGS_FILE = Path("arclens_settings.json")
@@ -2272,6 +2272,19 @@ class MainWindow(QMainWindow):
         collect(root)
 
         self.log.append(f"Found {len(videos)} videos.")
+        self.log.append(f"Date range: {start_dt.date()} to {end_dt.date()} (inclusive)")
+        # Per-day counts so missing days are obvious
+        from collections import Counter
+        day_counts = Counter()
+        for v in videos:
+            d = parse_date_from_string(str(v))
+            if d:
+                day_counts[d.date()] += 1
+        if day_counts:
+            days = sorted(day_counts)
+            self.log.append(f"Videos span {days[0]} to {days[-1]}")
+            for d in days:
+                self.log.append(f"  {d}: {day_counts[d]} video(s)")
         videos = filter_contained_videos(videos, self.log.append)
         self.log.append(f"{len(videos)} videos after removing contained clips.")
         if not videos:
