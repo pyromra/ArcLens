@@ -29,7 +29,7 @@ from PyQt6.QtCore import Qt, QDate, QThread, pyqtSignal, QPoint, QTimer
 from PyQt6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QIcon, QBrush
 
 # ====================== CONFIG ======================
-APP_VERSION = "1.1.3"
+APP_VERSION = "1.1.4"
 DEFAULT_ROOT = Path("/mnt/cameras")
 ZONES_FILE = Path("motion_zones.json")
 SETTINGS_FILE = Path("arclens_settings.json")
@@ -856,6 +856,26 @@ class DiscoveryWorker(QThread):
         dist = cv2.compareHist(h1.astype("float32"), h2.astype("float32"), cv2.HISTCMP_CORREL)
         return dist > (0.82 if kind == "person" else 0.75)
 
+    def _in_zones(self, cx, cy, frame_w, frame_h):
+        """True if the point is inside inclusion (or full frame) and not in exclusion."""
+        nx, ny = cx / frame_w, cy / frame_h
+        inc = self.zones.get("inclusion", []) if isinstance(self.zones, dict) else []
+        exc = self.zones.get("exclusion", []) if isinstance(self.zones, dict) else []
+        def inside(zones):
+            for z in zones:
+                pts = z.get("points", [])
+                if len(pts) < 3:
+                    continue
+                arr = np.array(pts, dtype=np.float32)
+                if cv2.pointPolygonTest(arr, (nx, ny), False) >= 0:
+                    return True
+            return False
+        if inc and not inside(inc):
+            return False
+        if exc and inside(exc):
+            return False
+        return True
+
     def run(self):
         DISCOVERY_DIR.mkdir(parents=True, exist_ok=True)
         model = YOLO("yolov8n.pt")
@@ -886,10 +906,14 @@ class DiscoveryWorker(QThread):
                 res = model(frame, classes=classes, conf=0.4, verbose=False)
                 if not res or len(res[0].boxes) == 0:
                     continue
+                fh, fw = frame.shape[:2]
                 for box in res[0].boxes:
                     cls = int(box.cls[0])
                     kind = "person" if cls == 0 else "car"
                     x1, y1, x2, y2 = [int(v) for v in box.xyxy[0]]
+                    cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+                    if not self._in_zones(cx, cy, fw, fh):
+                        continue
                     # For people, prefer the upper portion as a face-like crop
                     if kind == "person":
                         h = y2 - y1
@@ -2472,6 +2496,18 @@ class MainWindow(QMainWindow):
         self.gallery.clear()
         self._discovery_items = []
         zones = self.zones if (self.zones.get("inclusion") or self.zones.get("exclusion")) else self.canvas.get_all_zones()
+        if not zones.get("inclusion"):
+            reply = QMessageBox.question(
+                self, "No Inclusion Zone",
+                "No inclusion zone is set for the current camera.\n\n"
+                "People/cars will be searched on the FULL FRAME.\n\n"
+                "Continue?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                self.log.append("Discovery cancelled — no inclusion zone.")
+                return
+            self.log.append("Warning: no inclusion zone — searching the full frame")
         self.discovery_worker = DiscoveryWorker(videos, self.target_group_btns.checkedId(), zones)
         self.discovery_worker.log.connect(self.log.append)
         self.discovery_worker.progress.connect(lambda c, t: self.status.setText(f"Finding {c}/{t}"))
