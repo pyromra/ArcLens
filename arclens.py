@@ -29,7 +29,7 @@ from PyQt6.QtCore import Qt, QDate, QThread, pyqtSignal, QPoint, QTimer
 from PyQt6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QIcon, QBrush
 
 # ====================== CONFIG ======================
-APP_VERSION = "1.1.5"
+APP_VERSION = "1.1.6"
 DEFAULT_ROOT = Path("/mnt/cameras")
 ZONES_FILE = Path("motion_zones.json")
 SETTINGS_FILE = Path("arclens_settings.json")
@@ -224,6 +224,8 @@ def cleanup_discovery_files():
 class FaceEmbedder:
     """Face embeddings via InsightFace. Identity is compared by embedding, not color."""
     _app = None
+    _gpu_ok = None
+    _gpu_error = ""
 
     @classmethod
     def available(cls) -> bool:
@@ -232,6 +234,40 @@ class FaceEmbedder:
             return True
         except Exception:
             return False
+
+    @classmethod
+    def probe(cls):
+        """Load the model once. Returns (using_gpu, error_text)."""
+        if cls._gpu_ok is not None:
+            return cls._gpu_ok, cls._gpu_error
+        import io, contextlib
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(buf):
+                cls._get()
+        except Exception as e:
+            cls._gpu_ok = False
+            cls._gpu_error = str(e)
+            return False, cls._gpu_error
+        err = buf.getvalue()
+        cuda_failed = any(s in err for s in (
+            "Failed to load", "libcurand", "CUDAExecutionProvider", "cannot open shared object",
+            "cublas", "cudnn", "ProviderLibrary",
+        ))
+        try:
+            import onnxruntime as ort
+            providers = ort.get_available_providers()
+            has_cuda = "CUDAExecutionProvider" in providers
+        except Exception:
+            has_cuda = False
+            providers = []
+        if cuda_failed or not has_cuda:
+            cls._gpu_ok = False
+            cls._gpu_error = err.strip() or "CUDA provider is not available. Face matching will use the CPU."
+        else:
+            cls._gpu_ok = True
+            cls._gpu_error = ""
+        return cls._gpu_ok, cls._gpu_error
 
     @classmethod
     def _get(cls):
@@ -2486,6 +2522,26 @@ class MainWindow(QMainWindow):
         if self.target_group_btns.checkedId() in (0, 2) and not FaceEmbedder.available():
             QMessageBox.warning(self, "Face matching", "InsightFace is not installed. Person matching needs it.\n\nInstall with: pip install insightface onnxruntime")
             return
+        if self.target_group_btns.checkedId() in (0, 2):
+            using_gpu, gpu_err = FaceEmbedder.probe()
+            if not using_gpu:
+                self.log.append("Face model GPU unavailable; CPU fallback.")
+                if gpu_err:
+                    for line in gpu_err.splitlines()[:8]:
+                        self.log.append(line)
+                reply = QMessageBox.question(
+                    self, "GPU unavailable",
+                    "The face model could not use the GPU and will run on the CPU.\n\n"
+                    "This is slower. A fast CPU can still finish a discovery pass; a slower CPU may take a long time.\n\n"
+                    "Continue on CPU, or abort?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Abort,
+                )
+                if reply != QMessageBox.StandardButton.Yes:
+                    self.log.append("Discovery aborted — GPU unavailable and CPU was declined.")
+                    return
+                self.log.append("Continuing face discovery on CPU.")
+            else:
+                self.log.append("Face model using GPU.")
         start = self.start_date.date().toPyDate()
         end = self.end_date.date().toPyDate()
         if (end - start).days > 7:
@@ -2594,6 +2650,26 @@ class MainWindow(QMainWindow):
         if self.target_group_btns.checkedId() in (0, 2) and not FaceEmbedder.available():
             QMessageBox.warning(self, "Face matching", "InsightFace is not installed. Person matching needs it.\n\nInstall with: pip install insightface onnxruntime")
             return
+        if self.target_group_btns.checkedId() in (0, 2):
+            using_gpu, gpu_err = FaceEmbedder.probe()
+            if not using_gpu:
+                self.log.append("Face model GPU unavailable; CPU fallback.")
+                if gpu_err:
+                    for line in gpu_err.splitlines()[:8]:
+                        self.log.append(line)
+                reply = QMessageBox.question(
+                    self, "GPU unavailable",
+                    "The face model could not use the GPU and will run on the CPU.\n\n"
+                    "This is slower. A fast CPU can still finish a discovery pass; a slower CPU may take a long time.\n\n"
+                    "Continue on CPU, or abort?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Abort,
+                )
+                if reply != QMessageBox.StandardButton.Yes:
+                    self.log.append("Discovery aborted — GPU unavailable and CPU was declined.")
+                    return
+                self.log.append("Continuing face discovery on CPU.")
+            else:
+                self.log.append("Face model using GPU.")
         if self.reference_path is None or self.current_frame is None:
             QMessageBox.warning(self, "No Reference", "Select a reference video first.")
             return
