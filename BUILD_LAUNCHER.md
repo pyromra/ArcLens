@@ -19,11 +19,14 @@ pip install pyinstaller pyqt6
 pyinstaller --onefile --name "arclens" launcher.py
 ```
 
-Or simply run the script directly (recommended on Bazzite):
+Or run it from the ArcLens environment (recommended):
 
 ```bash
-python3 launcher.py
+source ~/arclens-venv/bin/activate
+python launcher.py
 ```
+
+See [docs/install.md](docs/install.md) for the environment, GPU libraries, and a desktop entry that works on Bazzite.
 
 You can also create a desktop entry:
 
