@@ -14,6 +14,13 @@ ArcLens is camera-agnostic. It is not affiliated with or endorsed by Ubiquiti or
   - Person / Car detection (YOLOv8) within a zone
   - Person / Car + color filter
 
+- **Finding a person**
+  - **Find people/cars** scans the date range (up to 7 days, first 200 videos unless you continue) and lists unique results
+  - People are matched by facial features (InsightFace embeddings), not by clothing or image color. Two images are treated as the same person only when their face signatures are close
+  - You can select more than one result, which helps if one person was split across a few photos
+  - Cars are matched by appearance. That path is not used for people
+  - Person/Car + Color means the selected person or car is present and the chosen color also appears somewhere in the frame
+
 - **Zone drawing**
   - Inclusion zones (left-drag, green) and exclusion zones (right-drag, red)
   - Semi-transparent fills
@@ -56,6 +63,7 @@ ArcLens is camera-agnostic. It is not affiliated with or endorsed by Ubiquiti or
 
 - Python 3.10+
 - A CUDA-capable GPU is recommended for YOLO modes (optional)
+- InsightFace and onnxruntime for person matching (`pip install insightface onnxruntime`). The face model downloads on first use
 
 ## Installation
 
@@ -78,7 +86,7 @@ python arclens.py
 3. Click **Scan for Cameras** and check the cameras to analyze.
 4. Load a reference video and draw zones. Click **Accept Zones**.
 5. Choose a detection mode and an output (CSV or Immich Album).
-6. Click **Start Analysis**.
+6. For Person/Car modes, click **Find people/cars**, select one or more results, then **Start Analysis**. Other modes can start analysis directly.
 
 ## Immich
 
