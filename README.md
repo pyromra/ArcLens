@@ -61,18 +61,26 @@ ArcLens is camera-agnostic. It is not affiliated with or endorsed by Ubiquiti or
 
 ## Requirements
 
-- Python 3.10+
-- A CUDA-capable GPU is recommended for YOLO modes (optional)
-- InsightFace and onnxruntime for person matching (`pip install insightface onnxruntime`). The face model downloads on first use
+- Python 3.12 (recommended). System Pythons newer than 3.13 may not have InsightFace or onnxruntime wheels
+- A CUDA-capable GPU is optional. Without it, face matching runs on the CPU after a confirmation
+- InsightFace for person matching. The face model downloads on first use
+- See [docs/install.md](docs/install.md) for Linux (including Bazzite) and Windows setup
 
 ## Installation
+
+Use Python 3.12. Full steps for Linux and Windows, including the GPU libraries, are in [docs/install.md](docs/install.md).
 
 ```bash
 git clone https://github.com/pyromra/ArcLens.git
 cd ArcLens
-python -m venv venv
-source venv/bin/activate   # On Windows: venv\Scripts\activate
-pip install -r requirements.txt
+bash packaging/install.sh          # Linux, CPU
+bash packaging/install.sh --gpu    # Linux, NVIDIA GPU
+```
+
+Windows:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File packaging\install.ps1
 ```
 
 ## Usage
