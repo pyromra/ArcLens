@@ -11,8 +11,14 @@ ArcLens is camera-agnostic. It is not affiliated with or endorsed by Ubiquiti or
 - **Detection Modes**
   - Motion detection within a user-drawn zone (default), with a sensitivity slider
   - Color matching (eyedropper, color wheel, video sampling, variance slider)
-  - Person / Car detection (YOLOv8) within a zone
-  - Person / Car + color filter
+  - Person / Car detection (YOLOv8) within a zone — **beta**
+  - Person / Car + color filter — **beta**
+
+- **Person search (beta)**
+  - On this release, person search finds a person in the frame and then compares the crop by overall appearance
+  - It does not compare facial features. Two different people with a similar overall look can be treated as the same, and one person can appear as more than one result
+  - Treat the results as a starting list to review, not as an identification
+  - Facial-feature matching is in development on the `dev` branch
 
 - **Zone drawing**
   - Inclusion zones (left-drag, green) and exclusion zones (right-drag, red)
