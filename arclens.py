@@ -29,7 +29,7 @@ from PyQt6.QtCore import Qt, QDate, QThread, pyqtSignal, QPoint, QTimer
 from PyQt6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QIcon, QBrush
 
 # ====================== CONFIG ======================
-APP_VERSION = "1.1.4"
+APP_VERSION = "1.1.5"
 DEFAULT_ROOT = Path("/mnt/cameras")
 ZONES_FILE = Path("motion_zones.json")
 SETTINGS_FILE = Path("arclens_settings.json")
@@ -220,6 +220,49 @@ def cleanup_discovery_files():
                 f.unlink()
             except Exception:
                 pass
+
+class FaceEmbedder:
+    """Face embeddings via InsightFace. Identity is compared by embedding, not color."""
+    _app = None
+
+    @classmethod
+    def available(cls) -> bool:
+        try:
+            import insightface  # noqa: F401
+            return True
+        except Exception:
+            return False
+
+    @classmethod
+    def _get(cls):
+        if cls._app is None:
+            from insightface.app import FaceAnalysis
+            app = FaceAnalysis(name="buffalo_s", providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
+            app.prepare(ctx_id=0, det_size=(640, 640))
+            cls._app = app
+        return cls._app
+
+    @classmethod
+    def embed(cls, bgr):
+        """Return a normalized embedding for the most prominent face, or None."""
+        if bgr is None or bgr.size == 0:
+            return None
+        try:
+            faces = cls._get().get(bgr)
+        except Exception:
+            return None
+        if not faces:
+            return None
+        face = max(faces, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]))
+        emb = np.array(face.embedding, dtype=np.float32)
+        n = np.linalg.norm(emb)
+        return emb / n if n else None
+
+    @staticmethod
+    def same_person(a, b, threshold=0.45):
+        if a is None or b is None:
+            return False
+        return float(np.dot(a, b)) >= threshold
 
 def resolve_root_path(raw: str, log_fn=None) -> Path:
     r"""
@@ -839,7 +882,7 @@ class DiscoveryWorker(QThread):
         self.target = target  # 0 person, 1 car, 2 both
         self.zones = zones
         self._running = True
-        self.clusters = []  # {hist, path, kind}
+        self.clusters = []  # {hist, emb, path, kind}
 
     def stop(self):
         self._running = False
@@ -921,18 +964,22 @@ class DiscoveryWorker(QThread):
                     crop = frame[max(0, y1):max(0, y2), max(0, x1):max(0, x2)]
                     if crop.size == 0 or crop.shape[0] < 20 or crop.shape[1] < 20:
                         continue
-                    hist = self._hist(crop)
-                    matched = False
-                    for c in self.clusters:
-                        if c["kind"] == kind and self._similar(hist, c["hist"], kind):
-                            matched = True
-                            break
+                    emb = None
+                    hist = None
+                    if kind == "person":
+                        emb = FaceEmbedder.embed(crop)
+                        if emb is None:
+                            continue  # no face found; skip rather than match on color
+                        matched = any(c["kind"] == "person" and FaceEmbedder.same_person(emb, c.get("emb")) for c in self.clusters)
+                    else:
+                        hist = self._hist(crop)
+                        matched = any(c["kind"] == "car" and self._similar(hist, c.get("hist"), "car") for c in self.clusters)
                     if matched:
                         continue
                     saved += 1
                     out = DISCOVERY_DIR / f"{kind}_{saved}.jpg"
                     cv2.imwrite(str(out), crop)
-                    self.clusters.append({"hist": hist, "path": str(out), "kind": kind})
+                    self.clusters.append({"hist": hist, "emb": emb, "path": str(out), "kind": kind})
                     if len(self.clusters) >= 60:
                         break
                 if len(self.clusters) >= 60:
@@ -964,9 +1011,15 @@ class AnalysisWorker(QThread):
         self.selected_refs = selected_refs or []
         self.target = target
         self._ref_hists = []
+        self._ref_embs = []
         for ref in self.selected_refs:
             img = cv2.imread(ref)
-            if img is not None and img.size:
+            if img is None or not img.size:
+                continue
+            emb = FaceEmbedder.embed(img)
+            if emb is not None:
+                self._ref_embs.append(emb)
+            else:
                 small = cv2.resize(img, (32, 32))
                 hist = cv2.calcHist([small], [0, 1, 2], None, [8, 8, 8], [0, 256, 0, 256, 0, 256])
                 cv2.normalize(hist, hist)
@@ -1283,16 +1336,15 @@ class AnalysisWorker(QThread):
                         if crop.size == 0:
                             continue
                         # If the user picked identities, require a match to one of them
-                        if self._ref_hists:
+                        if self._ref_embs or self._ref_hists:
                             if cls == 0:
-                                h = by2 - by1
-                                crop = frame[max(0, by1):max(0, by1 + int(h * 0.4)), max(0, bx1):max(0, bx2)]
-                            if crop.size == 0:
-                                continue
-                            small = cv2.resize(crop, (32, 32))
-                            hist = cv2.calcHist([small], [0, 1, 2], None, [8, 8, 8], [0, 256, 0, 256, 0, 256])
-                            cv2.normalize(hist, hist)
-                            matched = any(cv2.compareHist(hist.flatten().astype("float32"), rh.astype("float32"), cv2.HISTCMP_CORREL) > 0.8 for rh in self._ref_hists)
+                                emb = FaceEmbedder.embed(crop)
+                                matched = emb is not None and any(FaceEmbedder.same_person(emb, ref) for ref in self._ref_embs)
+                            else:
+                                small = cv2.resize(crop, (32, 32))
+                                hist = cv2.calcHist([small], [0, 1, 2], None, [8, 8, 8], [0, 256, 0, 256, 0, 256])
+                                cv2.normalize(hist, hist)
+                                matched = any(cv2.compareHist(hist.flatten().astype("float32"), rh.astype("float32"), cv2.HISTCMP_CORREL) > 0.8 for rh in self._ref_hists)
                             if not matched:
                                 continue
                         if self.mode == 3 and self.color is not None:
@@ -2431,6 +2483,9 @@ class MainWindow(QMainWindow):
     def find_people_cars(self):
         if self.mode_group.checkedId() not in (2, 3):
             return
+        if self.target_group_btns.checkedId() in (0, 2) and not FaceEmbedder.available():
+            QMessageBox.warning(self, "Face matching", "InsightFace is not installed. Person matching needs it.\n\nInstall with: pip install insightface onnxruntime")
+            return
         start = self.start_date.date().toPyDate()
         end = self.end_date.date().toPyDate()
         if (end - start).days > 7:
@@ -2535,6 +2590,9 @@ class MainWindow(QMainWindow):
 
     def extract_references(self):
         if self.mode_group.checkedId() not in (2, 3):
+            return
+        if self.target_group_btns.checkedId() in (0, 2) and not FaceEmbedder.available():
+            QMessageBox.warning(self, "Face matching", "InsightFace is not installed. Person matching needs it.\n\nInstall with: pip install insightface onnxruntime")
             return
         if self.reference_path is None or self.current_frame is None:
             QMessageBox.warning(self, "No Reference", "Select a reference video first.")
